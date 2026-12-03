@@ -13,6 +13,7 @@ the host. This serves that directory to the fav crawler over the frpc tunnel:
     POST /link/open         -> open a link in WeChat, wait for it to load, close it
     POST /post/page         -> a 公众号 post's page as WeChat itself loaded it
     POST /finder/video      -> a 视频号 video as WeChat itself downloaded it
+    POST /chat/video        -> a video sent in a chat, as WeChat downloaded it
 
 Items are listed from the JSON sidecars. `ack` keeps the JSON as a permanent
 dedupe tombstone (status set to "acked") and deletes only the media file, so the
@@ -86,6 +87,19 @@ recommended ones, which is why the file is found through the index rather than
 by what appeared. The answer is the MP4, or a JSON error: 400 for a bad id, 404
 when the video never finished downloading, 502 when the message could not be
 opened, 503 when no logged-in account has a 视频号 database.
+
+`/chat/video` is for a video sent straight into a chat (message type 43). Its
+message carries no address; WeChat keeps only a thumbnail,
+`MicroMsg/<account>/video/<name>.jpg`, until the video is tapped, and then
+downloads it next to the thumbnail as `<name>.mp4`. `<name>` is the message's
+imgPath, which the plugin reports (`img_path`, since plugin 0.4.13). The body is
+JSON, `{"message": {...}, "wait": <seconds, default 120>}`. If the MP4 is there
+whole already, it is returned; otherwise the message is opened in WeChat and the
+file polled until its MP4 boxes add up to its size. The answer is the MP4, or a
+JSON error: 400 for a missing message or one that is not a video, 404 when the
+plugin cannot find the message or the video never finished downloading (WeChat
+lets a chat video expire), 502 when the plugin could not be asked or the
+message could not be opened, 503 when the plugin is too old to name the file.
 """
 
 from __future__ import annotations
@@ -108,7 +122,7 @@ import zlib
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 _MSG_ID_RE = re.compile(r'^\d+$')
 _MEDIA_EXTS = ('jpg', 'png', 'gif', 'webp', 'wxgf', 'bin')
@@ -182,6 +196,8 @@ _MAX_TEXT_CHARS = 200
 _ACCOUNT_RE = re.compile(r'[0-9a-f]{32}')
 _MEDIA_ID_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
 _TABLE_RE = re.compile(r'FinderMediaCacheInfo\w*')
+# A chat video's imgPath, which names its files in the account's video directory.
+_VIDEO_NAME_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
 _MP4_BOX = struct.Struct('>I4s')
 # The post's identity, checked before any of it goes near a shell.
 _POST_FIELDS = {
@@ -336,17 +352,21 @@ def _target(request: object) -> dict | None:
     return target
 
 
-def _bridge_call(path: str, payload: dict, timeout: float = BRIDGE_TIMEOUT_SECONDS) -> tuple[int, dict]:
-    """POST to the plugin's bridge and return its status and JSON answer."""
+def _bridge_call(path: str, payload: dict | None, timeout: float = BRIDGE_TIMEOUT_SECONDS) -> tuple[int, dict]:
+    """POST `payload` to the plugin's bridge (GET without one) and return its status and JSON answer."""
     try:
         bridge_token = BRIDGE_TOKEN_FILE.read_text(encoding='utf-8').strip()
     except OSError as exc:
         msg = 'bridge token not found; is the plugin loaded?'
         raise OpenError(msg) from exc
-    body = json.dumps(payload).encode('utf-8')
+    headers = {'Authorization': f'Bearer {bridge_token}'}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload).encode('utf-8')
+        headers['Content-Type'] = 'application/json'
     conn = http.client.HTTPConnection(BRIDGE.hostname, BRIDGE.port or 80, timeout=timeout)
     try:
-        conn.request('POST', path, body, {'Authorization': f'Bearer {bridge_token}', 'Content-Type': 'application/json'})
+        conn.request('POST' if payload is not None else 'GET', path, body, headers)
         response = conn.getresponse()
         raw = response.read()
     except OSError as exc:
@@ -635,6 +655,80 @@ def _finder_video(feed_id: int, target: dict | None, wait: float) -> tuple[Path,
             _close_message()
 
 
+class PluginTooOld(RuntimeError):
+    """The plugin does not report what this needs; it has to be updated."""
+
+
+def _chat_video_name(target: dict) -> str:
+    """The name WeChat gives a chat video message's files (its imgPath), as the plugin reports it.
+
+    Raises LookupError when the plugin cannot find the message, ValueError when it
+    is not a video, PluginTooOld when the plugin does not report imgPath yet.
+    """
+    query = {'talker': target['talker'], 'msg_id': str(target['msg_id'])}
+    if 'create_time' in target:
+        query['create_time'] = str(target['create_time'])
+    status, answer = _bridge_call(f'/message?{urlencode(query)}', None)
+    if status == HTTPStatus.NOT_FOUND:
+        msg = f'the plugin cannot find message {target["msg_id"]}: {answer.get("error", "not found")}'
+        raise LookupError(msg)
+    if status != HTTPStatus.OK or not isinstance(answer.get('message'), dict):
+        msg = f'the plugin answered /message with HTTP {status} {answer.get("error", "")}'.rstrip()
+        raise OpenError(msg)
+    message = answer['message']
+    if message.get('kind') != 'video':
+        msg = f'message {target["msg_id"]} is a {message.get("kind")} message, not a video'
+        raise ValueError(msg)
+    if 'img_path' not in message:
+        msg = 'the FavInbox plugin is older than 0.4.13 and does not name a video\'s file; update and reload it'
+        raise PluginTooOld(msg)
+    name = Path(str(message.get('img_path') or '')).name
+    for suffix in ('.mp4', '.jpg'):
+        name = name.removesuffix(suffix)
+    if not _VIDEO_NAME_RE.fullmatch(name):
+        msg = f'WeChat names no file for video message {target["msg_id"]} (imgPath {message.get("img_path")!r})'
+        raise OpenError(msg)
+    return name
+
+
+def _chat_video_file(name: str) -> Path | None:
+    """The whole MP4 WeChat downloaded for a chat video, or None.
+
+    Looked up in every account's video directory: a chat video stays where it was
+    received, even after another account logged in.
+    """
+    for directory in (WECHAT_DATA / 'MicroMsg').glob('*/video'):
+        if not _ACCOUNT_RE.fullmatch(directory.parent.name):
+            continue
+        path = directory / f'{name}.mp4'
+        try:
+            if path.is_file() and _complete_mp4(path, 0):
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _chat_video(target: dict, wait: float) -> tuple[Path, str, bool] | None:
+    """(file, its name, whether WeChat had to open it), or None if it never finished downloading."""
+    name = _chat_video_name(target)
+    with _OPEN_LOCK:
+        found = _chat_video_file(name)
+        if found is not None:
+            return found, name, False
+        _open_message(target)
+        try:
+            deadline = time.monotonic() + wait
+            while time.monotonic() < deadline:
+                time.sleep(_POLL_SECONDS)
+                found = _chat_video_file(name)
+                if found is not None:
+                    return found, name, True
+            return None
+        finally:
+            _close_message()
+
+
 def _load_meta(msg_id: str) -> dict | None:
     path = DIR / f'{msg_id}.json'
     try:
@@ -711,6 +805,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == '/finder/video':
             self._finder_video()
+            return
+        if path == '/chat/video':
+            self._chat_video()
             return
         if path.startswith('/wx/'):
             self._forward()
@@ -852,7 +949,40 @@ class Handler(BaseHTTPRequestHandler):
             )
             self._send_json(HTTPStatus.NOT_FOUND, {'error': error})
             return
-        path, media_id, opened = found
+        self._send_video(*found)
+
+    def _chat_video(self) -> None:
+        length = int(self.headers.get('Content-Length') or 0)
+        try:
+            request = json.loads(self.rfile.read(length) or b'{}')
+            target = _target(request)
+            wait = min(float(request.get('wait', _DEFAULT_VIDEO_WAIT_SECONDS)), _MAX_VIDEO_WAIT_SECONDS)
+        except (ValueError, AttributeError, TypeError):
+            target, wait = None, 0
+        if target is None:
+            self._send_json(HTTPStatus.BAD_REQUEST, {'error': 'message must name the video message'})
+            return
+        try:
+            found = _chat_video(target, wait)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
+            return
+        except LookupError as exc:
+            self._send_json(HTTPStatus.NOT_FOUND, {'error': str(exc)})
+            return
+        except PluginTooOld as exc:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {'error': str(exc)})
+            return
+        except (OpenError, OSError) as exc:
+            self._send_json(HTTPStatus.BAD_GATEWAY, {'error': str(exc)})
+            return
+        if found is None:
+            error = f'WeChat opened the video but had not downloaded all of it after {wait:.0f}s; it may have expired'
+            self._send_json(HTTPStatus.NOT_FOUND, {'error': error})
+            return
+        self._send_video(*found)
+
+    def _send_video(self, path: Path, media_id: str, opened: bool) -> None:
         try:
             fh = path.open('rb')
             size = os.fstat(fh.fileno()).st_size
