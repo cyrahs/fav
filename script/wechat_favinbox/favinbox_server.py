@@ -97,8 +97,8 @@ JSON, `{"message": {...}, "wait": <seconds, default 120>}`. If the MP4 is there
 whole already, it is returned; otherwise the message is opened in WeChat and the
 file polled until its MP4 boxes add up to its size. The answer is the MP4, or a
 JSON error: 400 for a missing message or one that is not a video, 404 when the
-plugin cannot find the message or the video never finished downloading (WeChat
-lets a chat video expire), 502 when the plugin could not be asked or the
+plugin cannot find the message, WeChat shows a dialog saying the video failed
+(视频播放失败) or expired, or the video never finished downloading, 502 when the plugin could not be asked or the
 message could not be opened, 503 when the plugin is too old to name the file.
 """
 
@@ -198,6 +198,10 @@ _MEDIA_ID_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
 _TABLE_RE = re.compile(r'FinderMediaCacheInfo\w*')
 # A chat video's imgPath, which names its files in the account's video directory.
 _VIDEO_NAME_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
+# How often, in polls, a chat video's download checks for a dialog saying it failed.
+_DIALOG_CHECK_POLLS = 3
+# What WeChat's dialogs say when a chat video will not come: 视频播放失败, 已过期, 已被清理.
+_VIDEO_FAILED_WORDS = ('失败', '过期', '清理')
 _MP4_BOX = struct.Struct('>I4s')
 # The post's identity, checked before any of it goes near a shell.
 _POST_FIELDS = {
@@ -709,8 +713,26 @@ def _chat_video_file(name: str) -> Path | None:
     return None
 
 
+class VideoFailed(RuntimeError):
+    """WeChat said, in a dialog, that it cannot play the video."""
+
+
+def _dialog_texts() -> list[str]:
+    """What a dialog WeChat shows over its screen says; empty without one, or if the plugin cannot tell."""
+    try:
+        status, answer = _bridge_call('/ui/dump', None)
+    except OpenError:
+        return []
+    texts = answer.get('dialog') if status == HTTPStatus.OK else None
+    return [str(text) for text in texts] if isinstance(texts, list) else []
+
+
 def _chat_video(target: dict, wait: float) -> tuple[Path, str, bool] | None:
-    """(file, its name, whether WeChat had to open it), or None if it never finished downloading."""
+    """(file, its name, whether WeChat had to open it), or None if it never finished downloading.
+
+    Raises VideoFailed as soon as WeChat shows a dialog saying the video failed
+    (视频播放失败) or expired, rather than waiting it out.
+    """
     name = _chat_video_name(target)
     with _OPEN_LOCK:
         found = _chat_video_file(name)
@@ -719,11 +741,18 @@ def _chat_video(target: dict, wait: float) -> tuple[Path, str, bool] | None:
         _open_message(target)
         try:
             deadline = time.monotonic() + wait
+            polls = 0
             while time.monotonic() < deadline:
                 time.sleep(_POLL_SECONDS)
                 found = _chat_video_file(name)
                 if found is not None:
                     return found, name, True
+                polls += 1
+                if polls % _DIALOG_CHECK_POLLS == 0:
+                    said = _dialog_texts()
+                    if any(word in text for text in said for word in _VIDEO_FAILED_WORDS):
+                        msg = f'WeChat could not play video message {target["msg_id"]}: {" / ".join(said)}'
+                        raise VideoFailed(msg)
             return None
         finally:
             _close_message()
@@ -967,7 +996,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
             return
-        except LookupError as exc:
+        except (LookupError, VideoFailed) as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {'error': str(exc)})
             return
         except PluginTooOld as exc:

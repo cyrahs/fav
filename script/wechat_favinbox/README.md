@@ -25,7 +25,8 @@ It is not imported by the fav app; it runs inside WeChat via WAuxiliary/LSPosed.
   `<msgId>.<ext>` plus a `<msgId>.json` (written last, marking the item done).
   Failures write `<msgId>.err` so a later backfill retries them. Group chats,
   official accounts and outgoing messages are skipped. Videos and files are
-  recorded as JSON only (no download API yet).
+  recorded as JSON only (no download API; fav gets a chat video through the
+  host's `/chat/video` instead).
 - Long-pressing a conversation adds a **"FavInbox 补抓图片"** menu item that
   pages back through the conversation's history and saves any images not saved
   yet.
@@ -38,13 +39,19 @@ Inbox directory (inside the container):
 
 ## Install / update
 
-Copy both files into the plugin folder, matching the owner and modes of the
-existing plugins, then reload in WAuxiliary.
+Copy both files into the plugin folder through Android's shared-storage path
+(`/sdcard/...`, which goes through its FUSE layer), then restart WeChat, which
+loads plugins when it starts. Writing to `/data/media/0/...` (or to its host
+directory) directly changes the file on disk, but WeChat keeps reading the old
+copy the FUSE layer has cached, even across a restart.
 
 ```sh
-DIR=/data/media/0/Android/media/com.tencent.mm/WAuxiliary/Plugin/FavInbox
-su 0 sh -c "mkdir -p $DIR && cp info.prop main.java $DIR/ \
-  && chown u0_a68:media_rw $DIR/* && chmod 660 $DIR/*"
+# in the redroid pod (root shell), with the files staged in /data/local/tmp
+DIR=/sdcard/Android/media/com.tencent.mm/WAuxiliary/Plugin/FavInbox
+cat /data/local/tmp/main.java > $DIR/main.java
+cat /data/local/tmp/info.prop > $DIR/info.prop
+am force-stop com.tencent.mm && am start -n com.tencent.mm/.ui.LauncherUI
+tail -2 $DIR/plugin.log    # FavInbox <version> loaded ... / FavBridge listening on 9971
 ```
 
 ## HTTP API (`favinbox_server.py`)
@@ -62,6 +69,7 @@ drain the inbox over the frpc tunnel. It runs on the oracle host, binds
 | POST | `/link/open` | open a link in WeChat, wait for it to load, close it |
 | POST | `/post/page` | a 公众号 post's page, as WeChat itself loads it |
 | POST | `/finder/video` | a 视频号 video, as WeChat's player cached it |
+| POST | `/chat/video` | a video sent in a chat, as WeChat downloaded it |
 
 `ack` keeps `<msg_id>.json` (with `status: acked`) as a permanent dedupe
 tombstone so the plugin's backfill never re-saves an item fav already has, and
@@ -123,6 +131,23 @@ account registered in mainland China: an overseas one gets empty feeds and
 「轻触重试」. Errors: 400 for a bad id, 404 when the video was not whole within
 `wait`, 502 when the message could not be opened, 503 when no account has a
 视频号 database.
+
+`/chat/video` is for a video sent straight into a chat (message type 43,
+`kind: video`). Its message carries no address: WeChat keeps a thumbnail,
+`MicroMsg/<account>/video/<name>.jpg`, and downloads the video next to it as
+`<name>.mp4` only once the message is tapped. `<name>` is the message's imgPath,
+which the bridge reports as `img_path` (plugin 0.4.13 and later). The endpoint
+takes `{"message": {...}, "wait": 120}` (at most 300), asks the bridge for the
+message's `img_path`, returns the MP4 if WeChat has it whole already (its MP4
+boxes add up to its size), and otherwise taps the message open (the video plays
+in WeChat's player) and polls until it is, then backs out to the chat. The
+oracle host reaches WeChat's CDN at about 100 KB/s, so a 14 MB video takes two
+minutes. A dialog WeChat shows over the player saying the video failed
+(视频播放失败) or expired ends the wait early. Errors: 400 for a missing message
+or one that is not a video, 404 when the plugin cannot find the message, WeChat
+said the video failed, or it was not whole within `wait`,
+502 when the plugin could not be asked or the message could not be opened, 503
+when the plugin is older than 0.4.13.
 
 ### Deploy on oracle
 
@@ -242,7 +267,9 @@ sent.
 
 `GET /ui/dump` lists what the plugin sees in WeChat's top activity: each shown
 view's class, screen bounds, text (cut to 16 characters), whether it is
-clickable, and the message or conversation its tag carries.
+clickable, and the message or conversation its tag carries; `dialog` holds the
+texts of a window of WeChat's own that has the focus over the activity (a
+dialog, or the chat video player), empty without one.
 
 `GET /ui/selftest` checks how WAuxiliary's BeanShell handles a few forms the
 bridge relies on: try/finally, break, continue, a local captured by a scripted
@@ -306,9 +333,13 @@ an injected `KEYCODE_BACK`, or the activity's own `onBackPressed()` if the
 system refuses it. A window of another WeChat process (a web page) takes no
 keys from this one (Android requires `INJECT_EVENTS` for that), so such a page
 is closed by finishing its own task (`ActivityManager.getAppTasks()`, the newest
-task whose root is not `LauncherUI`), which leaves the chat as it was; only when
-there is no such task is it WeChat's launcher intent with
-`FLAG_ACTIVITY_CLEAR_TOP`, which also resets the chat to the chat list.
+task whose root is not `LauncherUI`), which leaves the chat as it was. When
+there is no such task, a window of WeChat's own process that holds the focus over
+the activity (a dialog, the chat video player; found through
+`WindowInspector.getGlobalWindowViews()`) gets a Back key dispatched straight
+into it. Only when there is neither is it WeChat's launcher intent with
+`FLAG_ACTIVITY_CLEAR_TOP`, which also resets the chat to the chat list (and
+does not close such a window).
 
 Not exposed: downloading videos, voice and files (WAuxiliary has no API for
 them; their CDN fields are in the event), and WAuxiliary's `eval`, hook,
