@@ -1322,8 +1322,10 @@ impl Wechat {
         ))
     }
 
-    /// `_resolve_unsupported`: unpin the report of a message that was saved after all.
-    async fn resolve_unsupported(&mut self, message: &Dict, work: &str) -> Result<(), Failure> {
+    /// `_resolve_unsupported`: unpin the report of a message that was saved after all, or
+    /// given up on (`failure`): it is no longer something fav cannot do, and the failed run
+    /// says why it was not saved.
+    async fn resolve_unsupported(&mut self, message: &Dict, work: &str, failure: Option<&str>) -> Result<(), Failure> {
         let sender = self.sender_name(&sender_of(message)).await?;
         let resolution = Self::unsupported_key(message).and_then(|key| {
             Ok((
@@ -1333,7 +1335,14 @@ impl Wechat {
                     source: JOB_KEY.to_owned(),
                     header: HEADER.to_owned(),
                     title: format!("From {sender}"),
-                    body: format!("Saved after all as {work} | Message ID {}", py_str(item(message, "msg_id")?)),
+                    body: match failure {
+                        None => format!("Saved after all as {work} | Message ID {}", py_str(item(message, "msg_id")?)),
+                        Some(error) => format!(
+                            "Tried as {work} and given up | Message ID {} | {}",
+                            py_str(item(message, "msg_id")?),
+                            head(error, 200)
+                        ),
+                    },
                     ..Resolution::default()
                 },
             ))
@@ -1394,6 +1403,8 @@ impl Wechat {
                         .await?;
                     if gave_up {
                         self.settle_outage(&row, End::GivenUp).await;
+                        // A row requeued from a report unpins it; for any other row this finds nothing.
+                        self.resolve_unsupported(&row.message, &row.work, Some(&error)).await?;
                     }
                     if let Next::WaitOut(service) = next {
                         // Not a failed run: the item waits, and the outage has one
@@ -1421,7 +1432,7 @@ impl Wechat {
             self.finish_work(&row, "", row.attempts, "done").await?;
             self.settle_outage(&row, End::Saved).await;
             // A row requeued from a report unpins it; for any other row this finds nothing.
-            self.resolve_unsupported(&row.message, &row.work).await?;
+            self.resolve_unsupported(&row.message, &row.work, None).await?;
             saved += 1;
         }
         Ok((saved, failures))

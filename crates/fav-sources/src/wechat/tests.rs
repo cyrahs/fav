@@ -3412,6 +3412,33 @@ async fn a_reported_chat_video_is_saved_and_its_report_resolved() {
     env.finish().await;
 }
 
+#[tokio::test]
+async fn a_reported_chat_video_wechat_says_failed_is_given_up_and_its_report_resolved() {
+    let mut inbox = Inbox::bridge(Vec::new());
+    inbox.chat_video = Some(Reply::json(
+        410,
+        &json!({"error": "WeChat could not play video message 70: 视频播放失败"}),
+    ));
+    let env = Env::new(inbox, Sites::default()).await;
+    env.set_state("events_after", "9").await;
+    env.set_state("work_version", "8").await;
+    env.set_state("unsupported_since", "0").await;
+    let kept = queued_message(&object(&chat_video_message(70)), "unsupported");
+    let kept: Json = serde_json::from_str(&pyjson::dumps(&Value::Dict(kept), &DumpOptions::plain()).expect("JSON")).expect("JSON");
+    env.enqueue(70, "unsupported", 5, &kept, "reported").await;
+
+    env.run_err().await;
+
+    let queued = env.queue(70).await;
+    assert_eq!((queued.work.as_str(), queued.status.as_str()), ("chat_video", "failed"));
+    let resolved = env.notifier.resolved();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].0, format!("wechat:unsupported:70:{}", CREATE_TIME + 70));
+    assert!(resolved[0].1.body.contains("given up"), "{}", resolved[0].1.body);
+    assert!(resolved[0].1.body.contains("视频播放失败"), "{}", resolved[0].1.body);
+    env.finish().await;
+}
+
 // ---------- transport failures ----------
 
 /// The first half of `content` under a `content-length` naming all of it.
