@@ -44,7 +44,7 @@ import org.json.JSONObject;
 // returns void), and keeps state shared with callbacks in Atomic* holders: script
 // variables captured by a lambda or an anonymous class are treated as final.
 
-String PLUGIN_VERSION = "0.4.12";
+String PLUGIN_VERSION = "0.4.13";
 int WAIT_MS = 60000;
 int PAGE_SIZE = 100;
 int MAX_JSON_BODY = 1024 * 1024;
@@ -641,6 +641,10 @@ JSONObject messageJson(Object msg) {
     j.put("at_users", jsonValue(getter(msg, "getAtUserList"), 0));
     j.put("content", nn(getter(msg, "getContent")));
     j.put("msg_source", nn(getter(msg, "getMsgSource")));
+    // A video message's content is only its length; WeChat names its files
+    // after imgPath (video/<imgPath>.jpg for the thumbnail, .mp4 once the
+    // video was opened), which is how the host finds the video.
+    if (isTrue(msg, "isVideo")) j.put("img_path", nn(getter(msg, "getImgPath")));
     String[] nested = new String[] {"getImageMsg", "image", "getFileMsg", "file", "getQuoteMsg", "quote", "getPatMsg", "pat"};
     for (int i = 0; i < nested.length; i += 2) {
         Object v = getter(msg, nested[i]);
