@@ -17,7 +17,9 @@
 //! first opened in the agent's WeChat (`POST /link/open`) and then read by
 //! [`crate::post_links`], an image post behind the site's captcha through `POST /post/page`;
 //! a 视频号 video is looked up through TikHub and its start decrypted here
-//! ([`crate::wechat_channels`]). Any other message received in a private chat is reported
+//! ([`crate::wechat_channels`]); a video sent straight into the chat is opened in WeChat,
+//! which downloads it, and read back through `POST /chat/video`. Any other message received
+//! in a private chat is reported
 //! through the notification channels, and the row waits as `reported` until this source
 //! learns to save it. A failed item is retried as [`crate::link_retry`] says, the rule
 //! Telegram's links follow too: up to [`MAX_ATTEMPTS`] times, one per run, and through
@@ -99,13 +101,17 @@ pub const OUTAGE_MAX_ATTEMPTS: i64 = 48;
 pub const OPEN_WAIT_SECONDS: u64 = 30;
 /// How long it waits for WeChat to load any other link it opened before closing it.
 pub const LINK_WAIT_SECONDS: u64 = 20;
+/// How long it waits for WeChat to download a chat video it opened: the oracle host
+/// reaches WeChat's CDN at about 100 KB/s, two minutes for a 14 MB video. The service
+/// allows at most this.
+pub const CHAT_VIDEO_WAIT_SECONDS: u64 = 300;
 /// How long WeChat may take to reach a message before opening it: it scrolls the chat back
 /// as far as the message is, however old.
 pub const TAP_OPEN_SECONDS: u64 = 1200;
 pub const CURSOR_KEY: &str = "events_after";
 /// What [`work_for`] recognises. Bump it whenever it learns a new kind of message, so the
 /// event log is read again from the start and messages skipped before are picked up.
-pub const WORK_VERSION: &str = "8";
+pub const WORK_VERSION: &str = "9";
 pub const WORK_VERSION_KEY: &str = "work_version";
 /// From when messages with nothing to save are reported (ms, as `create_time`).
 pub const UNSUPPORTED_SINCE_KEY: &str = "unsupported_since";
@@ -113,6 +119,8 @@ pub const NGA_LOGIN_KEY: &str = "wechat:nga-login";
 pub const TIKHUB_KEY: &str = "wechat:tikhub";
 /// A Zhihu post waits for the Zhihu profile to be signed in (D186, D187).
 pub const ZHIHU_LOGIN_KEY: &str = "wechat:zhihu-login";
+/// WeChat said a chat video failed or expired: tried again, it never comes (D195).
+const CHAT_VIDEO_GONE_KEY: &str = "wechat:chat-video-gone";
 const AUTH_KEY: &str = "wechat:auth";
 const UNREACHABLE_KEY: &str = "wechat:unreachable";
 const BRIDGE_KEY: &str = "wechat:bridge";
@@ -128,6 +136,8 @@ pub const WORK_IMAGE: &str = "image";
 pub const WORK_STICKER: &str = "sticker";
 pub const WORK_ARTICLE: &str = "article";
 pub const WORK_CHANNEL_VIDEO: &str = "channel_video";
+/// A video sent in the chat itself (message type 43), not a share.
+pub const WORK_CHAT_VIDEO: &str = "chat_video";
 pub const WORK_UNSUPPORTED: &str = "unsupported";
 /// Messages that carry nothing anyone sent on purpose: not reported as unsupported.
 pub const SILENT_KINDS: [&str; 4] = ["pat", "recalled", "system", "voip"];
@@ -484,9 +494,9 @@ fn is_silent(kind: Option<&Value>) -> Result<bool, PyError> {
 
 /// `work_for`: what a bridge event asks of this source, or `None`.
 ///
-/// Only messages the account received in a private chat count. An image is an image; any
-/// other message is a sticker, a shared post or a 视频号 video by its content, else a report
-/// unless it is a kind nobody sends on purpose.
+/// Only messages the account received in a private chat count. An image is an image and a
+/// video a chat video; any other message is a sticker, a shared post or a 视频号 video by its
+/// content, else a report unless it is a kind nobody sends on purpose.
 pub fn work_for(event: &Value) -> Result<Option<&'static str>, PyError> {
     let Some(event) = event.as_dict() else { return Ok(None) };
     if event.get("kind") != Some(&Value::from("message")) {
@@ -503,6 +513,10 @@ pub fn work_for(event: &Value) -> Result<Option<&'static str>, PyError> {
     }
     if message.get("kind") == Some(&Value::from("image")) {
         return Ok(Some(WORK_IMAGE));
+    }
+    // Its content is only the video's length; WeChat itself fetches the video.
+    if message.get("kind") == Some(&Value::from("video")) {
+        return Ok(Some(WORK_CHAT_VIDEO));
     }
     let content = str_or_empty(message.get("content"));
     // A large sticker is an app message rather than an emoji one, so the content decides.
@@ -577,6 +591,18 @@ pub fn image_item(message: &Dict) -> Result<Dict, PyError> {
     item.insert("talker", Value::Str(str_or_empty(message.get("talker"))));
     item.insert("sender", Value::Str(sender_of(message)));
     item.insert("md5", Value::Str(str_or_empty(message.get("md5"))));
+    Ok(item)
+}
+
+/// A chat video from the queue, in the shape [`relative_path`] and `wechat_inbox` take: it
+/// is stored beside the images, named the same way.
+pub fn chat_video_item(message: &Dict) -> Result<Dict, PyError> {
+    let mut item = Dict::new();
+    item.insert("msg_id", item_of(message, "msg_id")?);
+    item.insert("create_time", item_of(message, "create_time")?);
+    item.insert("type", Value::from("video"));
+    item.insert("talker", Value::Str(str_or_empty(message.get("talker"))));
+    item.insert("sender", Value::Str(sender_of(message)));
     Ok(item)
 }
 
@@ -789,6 +815,7 @@ pub struct Clients {
     inbox: HttpClient,
     link_open: HttpClient,
     post_page: HttpClient,
+    chat_video: HttpClient,
 }
 
 impl Clients {
@@ -815,6 +842,7 @@ impl Clients {
             inbox: build(REQUEST_TIMEOUT_SECONDS)?,
             link_open: build(TAP_OPEN_SECONDS + LINK_WAIT_SECONDS + REQUEST_TIMEOUT_SECONDS)?,
             post_page: build(TAP_OPEN_SECONDS + OPEN_WAIT_SECONDS + REQUEST_TIMEOUT_SECONDS)?,
+            chat_video: build(TAP_OPEN_SECONDS + CHAT_VIDEO_WAIT_SECONDS + REQUEST_TIMEOUT_SECONDS)?,
         })
     }
 }
@@ -1329,6 +1357,7 @@ impl Wechat {
         match row.work.as_str() {
             WORK_ARTICLE => self.save_article(message, row.attempts).await?,
             WORK_CHANNEL_VIDEO => self.save_channel_video(message).await?,
+            WORK_CHAT_VIDEO => self.save_chat_video(message).await?,
             WORK_STICKER => self.save_sticker(message).await?,
             WORK_UNSUPPORTED => {
                 self.report_unsupported(message).await?;
@@ -1354,7 +1383,11 @@ impl Wechat {
                     log().warning(format_args!("Failed to save WeChat {} {}: {error}", row.work, row.msg_id));
                     // A missing NGA or Zhihu login or TikHub key is a setting to fix, not a failed try.
                     let waits = [NGA_LOGIN_KEY, TIKHUB_KEY, ZHIHU_LOGIN_KEY].contains(&failure.dedupe_key());
-                    let attempts = row.attempts + i64::from(!waits);
+                    let attempts = if failure.dedupe_key() == CHAT_VIDEO_GONE_KEY {
+                        row.attempts.max(MAX_ATTEMPTS)
+                    } else {
+                        row.attempts + i64::from(!waits)
+                    };
                     let next = link_retry::next(waits, failure.failing_service(), attempts, OUTAGE_MAX_ATTEMPTS);
                     let gave_up = next == Next::GiveUp;
                     self.finish_work(&row, &error, attempts, if gave_up { "failed" } else { "pending" })
@@ -2503,6 +2536,120 @@ impl Wechat {
             ..NewNotification::default()
         };
         self.enqueue(notification, "wechat video notification", msg_id).await;
+        Ok(())
+    }
+
+    // ---------- chat videos ----------
+
+    /// Have the `FavInbox` service get a chat video from WeChat into `partial`; its size.
+    /// WeChat only downloads it once the message is opened, which the service has the
+    /// plugin do by tapping it, as for shared links.
+    async fn fetch_chat_video(&self, message: &Dict, partial: &Path) -> Result<u64, Failure> {
+        let msg_id = py_str(item(message, "msg_id")?);
+        let body = dict(vec![
+            ("message", Value::Dict(open_target(message, &[])?)),
+            ("wait", Value::Int(i128::from(CHAT_VIDEO_WAIT_SECONDS))),
+        ]);
+        let request = Self::json_request(self.url("/chat/video"), &body)?;
+        let failure = format!("FavInbox could not get chat video {msg_id} from WeChat");
+        let mut response = match self.clients.chat_video.send(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                let error = transport_error(&error);
+                if !is_http_error(&error) {
+                    return Err(error.into());
+                }
+                return Err(Failure::inbox(format!("{failure}: {}", error.message)));
+            }
+        };
+        if response.status() == 401 {
+            return Err(Self::unauthorized());
+        }
+        if response.status() != 200 {
+            let status = response.status();
+            let mut answer = Vec::new();
+            while let Ok(Some(chunk)) = response.chunk().await {
+                answer.extend_from_slice(&chunk);
+            }
+            let message = format!("{failure}: HTTP {status}{}", error_detail(&answer));
+            if status == 410 {
+                return Err(Failure::keyed(message, CHAT_VIDEO_GONE_KEY));
+            }
+            return Err(Failure::inbox(message));
+        }
+        if let Some(folder) = partial.parent() {
+            tokio::fs::create_dir_all(folder).await.map_err(|error| os_error(&error, folder))?;
+        }
+        let mut file = tokio::fs::File::create(partial).await.map_err(|error| os_error(&error, partial))?;
+        let written = loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if let Err(error) = file.write_all(&chunk).await {
+                        break Err(io_error(&error));
+                    }
+                }
+                Ok(None) => break file.flush().await.map_err(|error| io_error(&error)),
+                Err(error) => {
+                    drop(file);
+                    return Err(cut_short(partial, &failure, &error.message).await);
+                }
+            }
+        };
+        drop(file);
+        if let Err(error) = written {
+            // A full disk leaves no partial file behind either; the write's error is the one told.
+            let _ = remove_file(partial).await;
+            return Err(error.into());
+        }
+        if !is_mp4(&file_head(partial).await?) {
+            remove_file(partial).await?;
+            return Err(Failure::inbox(format!("{failure}: what came back is not an MP4")));
+        }
+        let metadata = tokio::fs::metadata(partial).await.map_err(|error| os_error(&error, partial))?;
+        Ok(metadata.len())
+    }
+
+    async fn save_chat_video(&mut self, message: &Dict) -> Result<(), Failure> {
+        let item = chat_video_item(message)?;
+        if self.already_stored(&item).await? {
+            return Ok(());
+        }
+        let destination = off_thread(ensure_unique_path, self.cfg.path.join(relative_path(&item, "mp4")?)).await;
+        let partial = with_name(&destination, &format!("{}.part", file_name(&destination)));
+        let size = self.fetch_chat_video(message, &partial).await?;
+        tokio::fs::rename(&partial, &destination)
+            .await
+            .map_err(|error| rename_error(&error, &partial, &destination))?;
+        let local_path = self.relative(&destination);
+        self.record(&item, &local_path, usize::try_from(size).unwrap_or(usize::MAX)).await?;
+        log().info(format_args!(
+            "Saved WeChat chat video {} ({size} bytes) as {local_path}",
+            py_str(self::item(&item, "msg_id")?)
+        ));
+        self.notify_chat_video(&item, &destination, size).await
+    }
+
+    /// One message per video; Telegram gets its text only, as for 视频号 videos.
+    async fn notify_chat_video(&mut self, item: &Dict, saved: &Path, size: u64) -> Result<(), Failure> {
+        let sender = self.sender_name(&sender_of(item)).await?;
+        let msg_id = self::item(item, "msg_id")?;
+        let payload = dict(vec![
+            ("msg_id", msg_id.clone()),
+            ("sender", Value::Str(str_or_empty(item.get("sender")))),
+            ("saved_path", Value::Str(path_text(saved))),
+        ]);
+        #[allow(clippy::cast_precision_loss)] // reason: a size in MB for people to read
+        let megabytes = format!("{:.1} MB", size as f64 / 1_000_000.0);
+        let notification = NewNotification {
+            kind: "download_completed".to_owned(),
+            source: JOB_KEY.to_owned(),
+            header: HEADER.to_owned(),
+            title: file_name(saved),
+            body: format!("Video | {megabytes} | From {sender} | Message ID {}", py_str(msg_id)),
+            payload: Some(payload),
+            ..NewNotification::default()
+        };
+        self.enqueue(notification, "wechat chat video notification", msg_id).await;
         Ok(())
     }
 

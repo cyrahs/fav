@@ -26,7 +26,7 @@
       "wechat._LINK_WAIT_SECONDS": 20,
       "wechat._TAP_OPEN_SECONDS": 1200,
       "wechat._CURSOR_KEY": "events_after",
-      "wechat._WORK_VERSION": "8",
+      "wechat._WORK_VERSION": "9",
       "wechat._WORK_VERSION_KEY": "work_version",
       "wechat._UNSUPPORTED_SINCE_KEY": "unsupported_since",
       "wechat._NGA_LOGIN_KEY": "wechat:nga-login",
