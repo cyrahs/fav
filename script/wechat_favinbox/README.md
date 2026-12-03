@@ -139,14 +139,16 @@ account registered in mainland China: an overseas one gets empty feeds and
 which the bridge reports as `img_path` (plugin 0.4.13 and later). The endpoint
 takes `{"message": {...}, "wait": 120}` (at most 300), asks the bridge for the
 message's `img_path`, returns the MP4 if WeChat has it whole already (its MP4
-boxes add up to its size), and otherwise taps the message open (the video plays
-in WeChat's player) and polls until it is, then backs out to the chat. The
+boxes add up to its size and sampled blocks of its media data are not all
+zeros, which is what WeChat has not written yet), and otherwise taps the message
+open (the video plays in WeChat's player) and polls until it is and its size
+held for a poll, then backs out to the chat. The
 oracle host reaches WeChat's CDN at about 100 KB/s, so a 14 MB video takes two
 minutes. A dialog WeChat shows over the player saying the video failed
 (视频播放失败) or expired ends the wait early. Errors: 400 for a missing message
-or one that is not a video, 404 when the plugin cannot find the message, WeChat
-said the video failed, or it was not whole within `wait`,
-502 when the plugin could not be asked or the message could not be opened, 503
+or one that is not a video, 404 when the plugin cannot find the message or the
+video was not whole within `wait`, 410 when WeChat said the video failed or
+expired (fav gives such a video up at once), 502 when the plugin could not be asked or the message could not be opened, 503
 when the plugin is older than 0.4.13.
 
 ### Deploy on oracle

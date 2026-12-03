@@ -44,7 +44,7 @@ import org.json.JSONObject;
 // returns void), and keeps state shared with callbacks in Atomic* holders: script
 // variables captured by a lambda or an anonymous class are treated as final.
 
-String PLUGIN_VERSION = "0.4.15";
+String PLUGIN_VERSION = "0.4.16";
 int WAIT_MS = 60000;
 int PAGE_SIZE = 100;
 int MAX_JSON_BODY = 1024 * 1024;
@@ -1833,6 +1833,8 @@ android.view.View uiDialogRoot() {
 }
 
 // The texts a dialog of WeChat's shows, top to bottom; empty without one.
+// Only what is on screen: the chat video player keeps its neighbours' pages,
+// which may say they expired, laid out off it.
 List uiDialogTexts() {
     final android.view.View root = uiDialogRoot();
     final List texts = new ArrayList();
@@ -1844,6 +1846,8 @@ List uiDialogTexts() {
             while (!stack.isEmpty()) {
                 android.view.View v = (android.view.View) stack.remove(stack.size() - 1);
                 if (!v.isShown()) continue;
+                android.graphics.Rect r = new android.graphics.Rect();
+                if (!v.getGlobalVisibleRect(r) || r.isEmpty()) continue;
                 Object t = v instanceof android.widget.TextView ? ((android.widget.TextView) v).getText() : null;
                 if (t != null && String.valueOf(t).trim().length() > 0) texts.add(String.valueOf(t).trim());
                 if (v instanceof android.view.ViewGroup) {

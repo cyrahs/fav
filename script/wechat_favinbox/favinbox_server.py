@@ -95,10 +95,12 @@ downloads it next to the thumbnail as `<name>.mp4`. `<name>` is the message's
 imgPath, which the plugin reports (`img_path`, since plugin 0.4.13). The body is
 JSON, `{"message": {...}, "wait": <seconds, default 120>}`. If the MP4 is there
 whole already, it is returned; otherwise the message is opened in WeChat and the
-file polled until its MP4 boxes add up to its size. The answer is the MP4, or a
-JSON error: 400 for a missing message or one that is not a video, 404 when the
-plugin cannot find the message, WeChat shows a dialog saying the video failed
-(视频播放失败) or expired, or the video never finished downloading, 502 when the plugin could not be asked or the
+file polled until its MP4 boxes add up to its size, sampled blocks of its media
+data are not all zeros (what WeChat has not written yet), and its size held for
+a poll. The answer is the MP4, or a JSON error: 400 for a missing message or one
+that is not a video, 404 when the plugin cannot find the message or the video
+never finished downloading, 410 when WeChat shows a dialog saying the video
+failed (视频播放失败) or expired, 502 when the plugin could not be asked or the
 message could not be opened, 503 when the plugin is too old to name the file.
 """
 
@@ -202,6 +204,9 @@ _VIDEO_NAME_RE = re.compile(r'[A-Za-z0-9_]{1,128}')
 _DIALOG_CHECK_POLLS = 3
 # What WeChat's dialogs say when a chat video will not come: 视频播放失败, 已过期, 已被清理.
 _VIDEO_FAILED_WORDS = ('失败', '过期', '清理')
+# How much of a chat video's media data is read to tell it was all written.
+_SAMPLES = 16
+_SAMPLE_BYTES = 4096
 _MP4_BOX = struct.Struct('>I4s')
 # The post's identity, checked before any of it goes near a shell.
 _POST_FIELDS = {
@@ -373,7 +378,7 @@ def _bridge_call(path: str, payload: dict | None, timeout: float = BRIDGE_TIMEOU
         conn.request('POST' if payload is not None else 'GET', path, body, headers)
         response = conn.getresponse()
         raw = response.read()
-    except OSError as exc:
+    except (OSError, http.client.HTTPException) as exc:
         msg = f'bridge unreachable: {exc}'
         raise OpenError(msg) from exc
     finally:
@@ -612,6 +617,8 @@ def _complete_mp4(path: Path, expected_size: int) -> bool:
             length, kind = _MP4_BOX.unpack(fh.read(_MP4_BOX.size))
             header = _MP4_BOX.size
             if length == 1:
+                if offset + header + 8 > size:
+                    return False
                 length = struct.unpack('>Q', fh.read(8))[0]
                 header += 8
             elif length == 0:
@@ -621,6 +628,40 @@ def _complete_mp4(path: Path, expected_size: int) -> bool:
             seen.add(kind)
             offset += length
     return offset == size and {b'ftyp', b'moov', b'mdat'} <= seen
+
+
+def _mdat_written(path: Path) -> bool:
+    """Whether the media data of an MP4 whose boxes add up looks written all through.
+
+    A file WeChat fills in by range while playing can have its boxes in place before
+    the middle is downloaded: what is not there yet reads as zeros, which real video
+    data never runs to a whole sampled block of.
+    """
+    size = path.stat().st_size
+    spans: list[tuple[int, int]] = []
+    offset = 0
+    with path.open('rb') as fh:
+        while offset + _MP4_BOX.size <= size:
+            fh.seek(offset)
+            length, kind = _MP4_BOX.unpack(fh.read(_MP4_BOX.size))
+            header = _MP4_BOX.size
+            if length == 1:
+                length = struct.unpack('>Q', fh.read(8))[0]
+                header += 8
+            elif length == 0:
+                length = size - offset
+            if kind == b'mdat':
+                spans.append((offset + header, offset + length))
+            offset += length
+        for start, end in spans:
+            last = end - _SAMPLE_BYTES
+            if last <= start:
+                continue
+            for i in range(_SAMPLES):
+                fh.seek(start + (last - start) * i // (_SAMPLES - 1))
+                if not fh.read(_SAMPLE_BYTES).strip(b'\0'):
+                    return False
+    return True
 
 
 def _cached_video(feed_id: int) -> tuple[Path, str] | None:
@@ -633,7 +674,7 @@ def _cached_video(feed_id: int) -> tuple[Path, str] | None:
         try:
             if path.is_file() and _complete_mp4(path, total):
                 return path, media_id
-        except OSError:
+        except (OSError, struct.error):
             continue
     return None
 
@@ -706,9 +747,9 @@ def _chat_video_file(name: str) -> Path | None:
             continue
         path = directory / f'{name}.mp4'
         try:
-            if path.is_file() and _complete_mp4(path, 0):
+            if path.is_file() and _complete_mp4(path, 0) and _mdat_written(path):
                 return path
-        except OSError:
+        except (OSError, struct.error):
             continue
     return None
 
@@ -742,11 +783,16 @@ def _chat_video(target: dict, wait: float) -> tuple[Path, str, bool] | None:
         try:
             deadline = time.monotonic() + wait
             polls = 0
+            last_size = -1
             while time.monotonic() < deadline:
                 time.sleep(_POLL_SECONDS)
                 found = _chat_video_file(name)
                 if found is not None:
-                    return found, name, True
+                    # Only once WeChat has stopped writing it: the same size two polls running.
+                    size = found.stat().st_size
+                    if size == last_size:
+                        return found, name, True
+                    last_size = size
                 polls += 1
                 if polls % _DIALOG_CHECK_POLLS == 0:
                     said = _dialog_texts()
@@ -996,7 +1042,10 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {'error': str(exc)})
             return
-        except (LookupError, VideoFailed) as exc:
+        except VideoFailed as exc:
+            self._send_json(HTTPStatus.GONE, {'error': str(exc)})
+            return
+        except LookupError as exc:
             self._send_json(HTTPStatus.NOT_FOUND, {'error': str(exc)})
             return
         except PluginTooOld as exc:

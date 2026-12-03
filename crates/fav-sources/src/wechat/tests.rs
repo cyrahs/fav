@@ -3339,6 +3339,28 @@ async fn a_chat_video_wechat_did_not_download_is_retried_without_leaving_anythin
 }
 
 #[tokio::test]
+async fn a_chat_video_wechat_says_failed_is_given_up_at_once() {
+    let mut inbox = Inbox::bridge(vec![event(1, chat_video_message(70))]);
+    inbox.chat_video = Some(Reply::json(
+        410,
+        &json!({"error": "WeChat could not play video message 70: 视频播放失败"}),
+    ));
+    let env = Env::new(inbox, Sites::default()).await;
+
+    let error = env.run_err().await;
+
+    assert!(error.message().contains("chat_video 70 (gave up)"), "{}", error.message());
+    let queued = env.queue(70).await;
+    assert_eq!((queued.status.as_str(), queued.attempts), ("failed", 5));
+    assert!(queued.last_error.contains("HTTP 410"), "{}", queued.last_error);
+    assert!(!env.files().iter().any(|file| file.ends_with(".mp4") || file.ends_with(".part")));
+    // Not asked again on the next run.
+    env.run_ok().await;
+    assert_eq!(chat_video_requests(&env).len(), 1);
+    env.finish().await;
+}
+
+#[tokio::test]
 async fn a_chat_video_that_is_not_an_mp4_is_not_kept() {
     let mut inbox = Inbox::bridge(vec![event(1, chat_video_message(70))]);
     inbox.chat_video = Some(image_reply(b"<html>not a video</html>", "video/mp4"));

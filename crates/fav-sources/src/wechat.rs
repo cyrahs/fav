@@ -119,6 +119,8 @@ pub const NGA_LOGIN_KEY: &str = "wechat:nga-login";
 pub const TIKHUB_KEY: &str = "wechat:tikhub";
 /// A Zhihu post waits for the Zhihu profile to be signed in (D186, D187).
 pub const ZHIHU_LOGIN_KEY: &str = "wechat:zhihu-login";
+/// WeChat said a chat video failed or expired: tried again, it never comes (D195).
+const CHAT_VIDEO_GONE_KEY: &str = "wechat:chat-video-gone";
 const AUTH_KEY: &str = "wechat:auth";
 const UNREACHABLE_KEY: &str = "wechat:unreachable";
 const BRIDGE_KEY: &str = "wechat:bridge";
@@ -1381,7 +1383,11 @@ impl Wechat {
                     log().warning(format_args!("Failed to save WeChat {} {}: {error}", row.work, row.msg_id));
                     // A missing NGA or Zhihu login or TikHub key is a setting to fix, not a failed try.
                     let waits = [NGA_LOGIN_KEY, TIKHUB_KEY, ZHIHU_LOGIN_KEY].contains(&failure.dedupe_key());
-                    let attempts = row.attempts + i64::from(!waits);
+                    let attempts = if failure.dedupe_key() == CHAT_VIDEO_GONE_KEY {
+                        row.attempts.max(MAX_ATTEMPTS)
+                    } else {
+                        row.attempts + i64::from(!waits)
+                    };
                     let next = link_retry::next(waits, failure.failing_service(), attempts, OUTAGE_MAX_ATTEMPTS);
                     let gave_up = next == Next::GiveUp;
                     self.finish_work(&row, &error, attempts, if gave_up { "failed" } else { "pending" })
@@ -2565,24 +2571,36 @@ impl Wechat {
             while let Ok(Some(chunk)) = response.chunk().await {
                 answer.extend_from_slice(&chunk);
             }
-            return Err(Failure::inbox(format!("{failure}: HTTP {status}{}", error_detail(&answer))));
+            let message = format!("{failure}: HTTP {status}{}", error_detail(&answer));
+            if status == 410 {
+                return Err(Failure::keyed(message, CHAT_VIDEO_GONE_KEY));
+            }
+            return Err(Failure::inbox(message));
         }
         if let Some(folder) = partial.parent() {
             tokio::fs::create_dir_all(folder).await.map_err(|error| os_error(&error, folder))?;
         }
         let mut file = tokio::fs::File::create(partial).await.map_err(|error| os_error(&error, partial))?;
-        loop {
+        let written = loop {
             match response.chunk().await {
-                Ok(Some(chunk)) => file.write_all(&chunk).await.map_err(|error| io_error(&error))?,
-                Ok(None) => break,
+                Ok(Some(chunk)) => {
+                    if let Err(error) = file.write_all(&chunk).await {
+                        break Err(io_error(&error));
+                    }
+                }
+                Ok(None) => break file.flush().await.map_err(|error| io_error(&error)),
                 Err(error) => {
                     drop(file);
                     return Err(cut_short(partial, &failure, &error.message).await);
                 }
             }
-        }
-        file.flush().await.map_err(|error| io_error(&error))?;
+        };
         drop(file);
+        if let Err(error) = written {
+            // A full disk leaves no partial file behind either; the write's error is the one told.
+            let _ = remove_file(partial).await;
+            return Err(error.into());
+        }
         if !is_mp4(&file_head(partial).await?) {
             remove_file(partial).await?;
             return Err(Failure::inbox(format!("{failure}: what came back is not an MP4")));
