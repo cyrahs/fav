@@ -44,7 +44,7 @@ import org.json.JSONObject;
 // returns void), and keeps state shared with callbacks in Atomic* holders: script
 // variables captured by a lambda or an anonymous class are treated as final.
 
-String PLUGIN_VERSION = "0.4.13";
+String PLUGIN_VERSION = "0.4.14";
 int WAIT_MS = 60000;
 int PAGE_SIZE = 100;
 int MAX_JSON_BODY = 1024 * 1024;
@@ -1777,6 +1777,9 @@ String uiBack() {
         // Android refuses keys from this one: close that page's own task.
         String closed = uiFinishOtherTask();
         if (closed != null) return "closed " + closed;
+        // A dialog over the screen is this process's own window; neither of the
+        // others would take it away.
+        if (uiBackToDialog()) return "dialog";
         // Last resort; it brings back the chat list, not the chat.
         uiStartLauncher(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP);
         return "launcher";
@@ -1800,6 +1803,84 @@ String uiBack() {
     };
     onUi(uiTask);
     return "activity";
+}
+
+// The window of this process that has the focus when it is not the top
+// activity's own: a dialog WeChat put over the screen (a chat video that
+// expired shows one). Null when there is none, or WindowManagerGlobal cannot be
+// read. Runs on the UI thread.
+android.view.View uiDialogRoot() {
+    final android.app.Activity act = getTopActivity();
+    java.util.concurrent.Callable uiTask = new java.util.concurrent.Callable() {
+        public Object call() {
+            Object found = null;
+            try {
+                Class c = Class.forName("android.view.WindowManagerGlobal");
+                Object global = c.getMethod("getInstance", new Class[0]).invoke(null, new Object[0]);
+                java.lang.reflect.Field f = c.getDeclaredField("mViews");
+                f.setAccessible(true);
+                List roots = new ArrayList((List) f.get(global));
+                android.view.View decor = act == null ? null : act.getWindow().getDecorView();
+                for (int i = roots.size() - 1; i >= 0 && found == null; i--) {
+                    android.view.View v = (android.view.View) roots.get(i);
+                    if (v != decor && v.isShown() && v.hasWindowFocus()) found = v;
+                }
+            } catch (Throwable e) {
+                found = null;
+            }
+            return found;
+        }
+    };
+    Object root = onUi(uiTask);
+    return root instanceof android.view.View ? (android.view.View) root : null;
+}
+
+// The texts a dialog of WeChat's shows, top to bottom; empty without one.
+List uiDialogTexts() {
+    final android.view.View root = uiDialogRoot();
+    final List texts = new ArrayList();
+    if (root == null) return texts;
+    java.util.concurrent.Callable uiTask = new java.util.concurrent.Callable() {
+        public Object call() {
+            List stack = new ArrayList();
+            stack.add(root);
+            while (!stack.isEmpty()) {
+                android.view.View v = (android.view.View) stack.remove(stack.size() - 1);
+                if (!v.isShown()) continue;
+                Object t = v instanceof android.widget.TextView ? ((android.widget.TextView) v).getText() : null;
+                if (t != null && String.valueOf(t).trim().length() > 0) texts.add(String.valueOf(t).trim());
+                if (v instanceof android.view.ViewGroup) {
+                    android.view.ViewGroup g = (android.view.ViewGroup) v;
+                    for (int i = g.getChildCount() - 1; i >= 0; i--) stack.add(g.getChildAt(i));
+                }
+            }
+            return null;
+        }
+    };
+    onUi(uiTask);
+    return texts;
+}
+
+// Back into a dialog of this process, as the navigation bar would send it:
+// straight into its window, which needs no permission to inject.
+boolean uiBackToDialog() {
+    final android.view.View root = uiDialogRoot();
+    if (root == null) return false;
+    java.util.concurrent.Callable uiTask = new java.util.concurrent.Callable() {
+        public Object call() {
+            Object failure = null;
+            try {
+                long now = android.os.SystemClock.uptimeMillis();
+                root.dispatchKeyEvent(new android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BACK, 0));
+                root.dispatchKeyEvent(new android.view.KeyEvent(now, android.os.SystemClock.uptimeMillis(), android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BACK, 0));
+            } catch (Throwable e) {
+                failure = e;
+            }
+            return failure;
+        }
+    };
+    onUi(uiTask);
+    return true;
 }
 
 // Finishes the newest of WeChat's tasks that is not its main screen's, such as
@@ -2274,6 +2355,7 @@ JSONObject uiDump() {
     j.put("activity", nn(snap.get("activity")));
     j.put("focused", snap.get("focused"));
     j.put("touch_injection", !uiDispatchOnly.get());
+    j.put("dialog", new JSONArray(uiDialogTexts()));
     JSONArray views = new JSONArray();
     List nodes = (List) snap.get("nodes");
     for (int i = 0; i < nodes.size() && i < UI_DUMP_LIMIT; i++) {
