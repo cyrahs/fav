@@ -213,6 +213,8 @@ struct Inbox {
     images: HashMap<i64, Vec<u8>>,
     post_page: Option<Reply>,
     link_open: Option<Reply>,
+    /// `POST /chat/video`'s answer; WeChat never finished downloading it when unset.
+    chat_video: Option<Reply>,
     contacts: HashMap<String, Json>,
     /// Replaces every answer to `/ack/`.
     ack: Option<Reply>,
@@ -256,6 +258,14 @@ impl Inbox {
                 .post_page
                 .clone()
                 .unwrap_or_else(|| Reply::json(404, &json!({"error": "the post was not in the XWeb cache after 30s"})));
+        }
+        if path == "/chat/video" && request.method == "POST" {
+            return self.chat_video.clone().unwrap_or_else(|| {
+                Reply::json(
+                    404,
+                    &json!({"error": "WeChat opened the video but had not downloaded all of it after 300s; it may have expired"}),
+                )
+            });
         }
         if path == "/items" {
             return Reply::json(self.list_status.unwrap_or(200), &Json::Array(self.items.clone()));
@@ -1059,7 +1069,7 @@ async fn a_bridge_image_is_saved_recorded_and_dropped_from_the_inbox() {
     );
     let state = env.state().await;
     assert_eq!(state["events_after"], "7");
-    assert_eq!(state["work_version"], "8");
+    assert_eq!(state["work_version"], "9");
     assert!(state.contains_key("unsupported_since"));
     assert_eq!(state.len(), 3);
     assert_eq!(env.status(45).await, "done");
@@ -2183,7 +2193,7 @@ async fn new_kinds_of_work_read_the_event_log_again_once() {
     assert_eq!(env.status(45).await, "done");
     assert_eq!(env.status(63).await, "done");
     let state = env.state().await;
-    assert_eq!((state["events_after"].as_str(), state["work_version"].as_str()), ("6", "8"));
+    assert_eq!((state["events_after"].as_str(), state["work_version"].as_str()), ("6", "9"));
     assert!(state.contains_key("unsupported_since"));
     assert_eq!(state.len(), 3);
     assert_eq!(env.notifier.sent().len(), 1);
@@ -3234,6 +3244,149 @@ async fn a_reported_message_is_saved_once_supported_and_its_report_resolved() {
     assert_eq!((queued.work.as_str(), queued.status.as_str()), ("article", "done"));
     let resolved: Vec<String> = env.notifier.resolved().into_iter().map(|(key, _)| key).collect();
     assert_eq!(resolved, [format!("wechat:unsupported:63:{}", CREATE_TIME + 63)]);
+    env.finish().await;
+}
+
+// ---------- chat videos ----------
+
+/// A video sent in the chat itself: WeChat logs only its length as the content.
+fn chat_video_message(msg_id: i64) -> Json {
+    message(msg_id, json!({"type": 43, "kind": "video", "content": "0", "image": null}))
+}
+
+fn chat_video_requests(env: &Env) -> Vec<Seen> {
+    env.inbox_requests()
+        .into_iter()
+        .filter(|seen| seen.path() == "/chat/video")
+        .collect()
+}
+
+#[test]
+fn a_video_sent_in_the_chat_is_saved_rather_than_reported() {
+    assert_eq!(work(&event(1, chat_video_message(70))), Some("chat_video"));
+    // Sent by the account itself, or in a group: not this source's.
+    assert_eq!(work(&event(2, merge(chat_video_message(71), json!({"is_send": true})))), None);
+    assert_eq!(work(&event(3, merge(chat_video_message(72), json!({"chat": "group"})))), None);
+}
+
+#[tokio::test]
+async fn a_chat_video_is_fetched_through_wechat_and_kept_beside_the_images() {
+    let mut inbox = Inbox::bridge(vec![event(1, chat_video_message(70))]);
+    inbox.chat_video = Some(image_reply(MP4, "video/mp4"));
+    let env = Env::new(inbox, Sites::default()).await;
+
+    env.run_ok().await;
+    env.run_ok().await;
+
+    let requests = chat_video_requests(&env);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Json>(&requests[0].body).expect("JSON"),
+        json!({
+            "message": {"talker": "wxid_sender", "msg_id": 70, "create_time": CREATE_TIME + 70, "texts": []},
+            "wait": 300,
+        })
+    );
+    let relative = "2025-10/2025-10-05 031320 [70].mp4";
+    assert_eq!(std::fs::read(env.path().join(relative)).expect("saved"), MP4);
+    assert_eq!(env.files(), [relative]);
+    let rows = env.images().await;
+    assert_eq!(rows.len(), 1);
+    let (msg_id, create_time, local_path, size, metadata) = &rows[0];
+    assert_eq!(
+        (*msg_id, *create_time, local_path.as_str(), *size),
+        (70, CREATE_TIME + 70, relative, i64::try_from(MP4.len()).expect("small"))
+    );
+    assert_eq!(metadata.as_dict().and_then(|item| item.get("type")), Some(&Value::from("video")));
+    assert_eq!(env.status(70).await, "done");
+    let sent = env.notifier.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        (sent[0].kind.as_str(), sent[0].title.as_str(), sent[0].body.as_str()),
+        (
+            "download_completed",
+            "2025-10-05 031320 [70].mp4",
+            "Video | 0.0 MB | From wxid_sender | Message ID 70"
+        )
+    );
+    assert_eq!(payload(&sent[0], "saved_path"), &Value::Str(path_text(&env.path().join(relative))));
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn a_chat_video_wechat_did_not_download_is_retried_without_leaving_anything() {
+    let env = Env::new(Inbox::bridge(vec![event(1, chat_video_message(70))]), Sites::default()).await;
+
+    let error = env.run_err().await;
+
+    assert!(error.message().contains("chat_video 70"), "{}", error.message());
+    let queued = env.queue(70).await;
+    assert_eq!(
+        (queued.work.as_str(), queued.status.as_str(), queued.attempts),
+        ("chat_video", "pending", 1)
+    );
+    assert!(
+        queued
+            .last_error
+            .contains("HTTP 404: WeChat opened the video but had not downloaded all of it"),
+        "{}",
+        queued.last_error
+    );
+    assert_eq!(env.entries(), 0);
+    assert!(env.images().await.is_empty());
+    assert!(env.notifier.sent().is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn a_chat_video_that_is_not_an_mp4_is_not_kept() {
+    let mut inbox = Inbox::bridge(vec![event(1, chat_video_message(70))]);
+    inbox.chat_video = Some(image_reply(b"<html>not a video</html>", "video/mp4"));
+    let env = Env::new(inbox, Sites::default()).await;
+
+    env.run_err().await;
+
+    let queued = env.queue(70).await;
+    assert_eq!((queued.status.as_str(), queued.attempts), ("pending", 1));
+    assert!(queued.last_error.contains("not an MP4"), "{}", queued.last_error);
+    assert!(!env.files().iter().any(|file| file.ends_with(".mp4") || file.ends_with(".part")));
+    assert!(env.images().await.is_empty());
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn a_chat_video_cut_short_leaves_no_partial_file() {
+    let mut inbox = Inbox::bridge(vec![event(1, chat_video_message(70))]);
+    inbox.chat_video = Some(cut_short(MP4));
+    let env = Env::new(inbox, Sites::default()).await;
+
+    env.run_err().await;
+
+    assert_eq!(env.status(70).await, "pending");
+    assert!(!env.files().iter().any(|file| file.ends_with(".mp4") || file.ends_with(".part")));
+    env.finish().await;
+}
+
+#[tokio::test]
+async fn a_reported_chat_video_is_saved_and_its_report_resolved() {
+    let mut inbox = Inbox::bridge(Vec::new());
+    inbox.chat_video = Some(image_reply(MP4, "video/mp4"));
+    let env = Env::new(inbox, Sites::default()).await;
+    // Reported by an earlier version, which could not save chat videos.
+    env.set_state("events_after", "9").await;
+    env.set_state("work_version", "8").await;
+    env.set_state("unsupported_since", "0").await;
+    let kept = queued_message(&object(&chat_video_message(70)), "unsupported");
+    let kept: Json = serde_json::from_str(&pyjson::dumps(&Value::Dict(kept), &DumpOptions::plain()).expect("JSON")).expect("JSON");
+    env.enqueue(70, "unsupported", 5, &kept, "reported").await;
+
+    env.run_ok().await;
+
+    let queued = env.queue(70).await;
+    assert_eq!((queued.work.as_str(), queued.status.as_str()), ("chat_video", "done"));
+    assert_eq!(env.image_ids().await, [70]);
+    let resolved: Vec<String> = env.notifier.resolved().into_iter().map(|(key, _)| key).collect();
+    assert_eq!(resolved, [format!("wechat:unsupported:70:{}", CREATE_TIME + 70)]);
     env.finish().await;
 }
 

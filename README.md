@@ -318,7 +318,7 @@ downloaded.
 
 #### WeChat forwarded images, stickers, articles and videos
 
-`web.wechat` collects the images, stickers (表情), 公众号 articles and 视频号 videos forwarded to a WeChat account that runs in redroid
+`web.wechat` collects the images, videos, stickers (表情), 公众号 articles and 视频号 videos forwarded to a WeChat account that runs in redroid
 on another host. The WAuxiliary plugin in `script/wechat_favinbox/` exposes WeChat over HTTP (the
 bridge) and also saves the original of every image a private chat receives (the inbox);
 `favinbox_server.py` beside it serves both behind one bearer token (`FAVINBOX_TOKEN` on that host),
@@ -328,7 +328,11 @@ the bridge under `/wx/`. frp tunnels it into the cluster, where fav reaches it a
 Every run (`*/15 * * * *` by default) reads the bridge's message events after its cursor
 (`wechat_state`) and queues the images, stickers and article shares received in private chats in
 `wechat_events`. An image is fetched through `/wx/image` (or from the inbox when that fails) into
-`<path>/<YYYY-MM>/<YYYY-MM-DD HHMMSS> [<msg_id>].<ext>` and recorded in `wechat_inbox`. A sticker is
+`<path>/<YYYY-MM>/<YYYY-MM-DD HHMMSS> [<msg_id>].<ext>` and recorded in `wechat_inbox`. A video sent
+straight into the chat is stored and recorded the same way (`.mp4`, `"type": "video"` in its metadata):
+WeChat keeps only its thumbnail until the video is tapped, so the service's `/chat/video` has the
+account's WeChat open it, as for shared links below, waits up to five minutes for the download and
+returns the file. A sticker is
 stored and recorded the same way, downloaded from the `cdnurl` its message names (no login needed) and
 checked against its `md5`; when that fails, the `encrypturl` copy is decrypted with the message's
 `aeskey` (AES-128-CBC, the key doubling as the IV). A large sticker, which WeChat only loads when
@@ -360,8 +364,8 @@ tables are keyed `(msg_id, create_time)`. A failed item is
 retried on the next runs, five times at most, and for about a day when what failed is the service that reads it
 (TikHub, the Zhihu browser) and not the item (see [When a service is failing](#when-a-service-is-failing)). When the source learns a new kind of message, it reads
 the bridge's event log again from the start once, so earlier messages of that kind are picked up. The run then drains the inbox as a fallback: it downloads what
-is not stored yet, and acknowledges each item, which deletes the host's copy. Chat videos and files
-are not collected yet.
+is not stored yet, and acknowledges each item, which deletes the host's copy. Files are not collected
+yet.
 
 Every section is constructible from defaults, so an empty database boots with all sources disabled.
 Required fields are enforced by `validate_runnable()` only when a source is enabled: the API reports
