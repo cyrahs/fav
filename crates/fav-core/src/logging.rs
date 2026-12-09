@@ -241,7 +241,52 @@ pub fn log_file_path(dir: &Path, now: &DateTime<impl TimeZone<Offset: fmt::Displ
     dir.join(format!("{}.log", now.format("%Y%m%d")))
 }
 
-/// Install the console and file outputs and route `tracing` events into them.
+/// How long a dated log file is kept: [`init`] removes older ones (D196).
+pub const LOG_RETENTION_DAYS: i64 = 90;
+
+/// Remove the dated log files (`YYYYMMDD.log`) in `dir` from before `today` minus
+/// `keep_days`, and return their names, sorted. A process appends to the file of the day it
+/// started for as long as it runs, so a file is removed only when it was also last written
+/// before that day. Anything else in `dir` is left alone, and a file that cannot be removed
+/// is skipped.
+pub fn prune_old_logs(dir: &Path, today: chrono::NaiveDate, keep_days: i64) -> Vec<String> {
+    let Some(oldest_kept) = today.checked_sub_signed(chrono::TimeDelta::days(keep_days)) else {
+        return Vec::new();
+    };
+    let Some(written_before) = oldest_kept
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| midnight.and_local_timezone(Local).earliest())
+        .map(std::time::SystemTime::from)
+    else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(stamp) = name.strip_suffix(".log") else { continue };
+        if stamp.len() != 8 || !stamp.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(date) = chrono::NaiveDate::parse_from_str(stamp, "%Y%m%d") else {
+            continue;
+        };
+        let stale = entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < written_before));
+        if date < oldest_kept && stale && std::fs::remove_file(entry.path()).is_ok() {
+            removed.push(name.to_owned());
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Install the console and file outputs and route `tracing` events into them, after
+/// removing the log files older than [`LOG_RETENTION_DAYS`].
 ///
 /// `dir` is `./log` in production. Colors follow colorlog: on unless `NO_COLOR` is set,
 /// `FORCE_COLOR` winning. Calling it twice keeps the first setup.
@@ -260,6 +305,13 @@ pub fn init(level: Level, dir: &Path) -> io::Result<()> {
     });
     // Another subscriber may already be installed (tests); the fav loggers work regardless.
     let _ = tracing_subscriber::registry().with(Bridge).try_init();
+    let removed = prune_old_logs(dir, Local::now().date_naive(), LOG_RETENTION_DAYS);
+    if let (Some(first), Some(last)) = (removed.first(), removed.last()) {
+        get("logging").info(format!(
+            "Removed {} log files older than {LOG_RETENTION_DAYS} days ({first} to {last})",
+            removed.len()
+        ));
+    }
     Ok(())
 }
 
@@ -387,5 +439,51 @@ mod tests {
     fn log_file_is_named_by_start_date() {
         let time = DateTime::from_timestamp(1_762_790_400, 0).expect("valid");
         assert_eq!(log_file_path(Path::new("log"), &time), Path::new("log/20251110.log"));
+    }
+
+    #[test]
+    fn dated_log_files_past_the_retention_are_removed() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000); // 2025-06
+        for name in [
+            "20260801.log",
+            "20260910.log",
+            "20260911.log",
+            "20261209.log",
+            "notes.log",
+            "2026091.log",
+            "20269999.log",
+        ] {
+            let file = std::fs::File::create(dir.path().join(name)).expect("a file");
+            file.set_modified(long_ago).expect("an mtime");
+        }
+        // Started on 2026-08-20 and still written to since: its process is the one that kept it.
+        std::fs::write(dir.path().join("20260820.log"), "x").expect("a file");
+        std::fs::create_dir(dir.path().join("rust-deploy")).expect("a directory");
+        std::fs::create_dir(dir.path().join("20260101.log")).expect("a directory");
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).expect("a date");
+
+        // 2026-12-10 minus 90 days is 2026-09-11, the oldest day kept.
+        assert_eq!(prune_old_logs(dir.path(), today, 90), ["20260801.log", "20260910.log"]);
+
+        let mut left: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("listed")
+            .map(|entry| entry.expect("an entry").file_name().into_string().expect("utf-8"))
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                "20260101.log",
+                "20260820.log",
+                "2026091.log",
+                "20260911.log",
+                "20261209.log",
+                "20269999.log",
+                "notes.log",
+                "rust-deploy"
+            ]
+        );
+        assert_eq!(prune_old_logs(&dir.path().join("missing"), today, 90), Vec::<String>::new());
     }
 }

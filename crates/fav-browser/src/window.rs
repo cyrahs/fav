@@ -33,7 +33,7 @@ use crate::chromium::{LaunchOptions, playwright_chromium_executable};
 use crate::devtools::{DevToolsError, read_devtools_cookies, read_devtools_local_storage};
 use crate::driver::{BrowserContext, ContextOptions, Page};
 use crate::login::{BrowserLauncher, LaunchRequest, LoginBrowser, LoginError, PreparePage};
-use crate::profile::clear_stale_profile_locks;
+use crate::profile::{clear_stale_profile_locks, trim_profile_caches_logged};
 use crate::proxy::build_proxy_settings;
 
 /// `DEFAULT_DEVTOOLS_PORT`: the plain window's DevTools, on loopback.
@@ -296,6 +296,8 @@ async fn prepare_profile_and_display(profile_dir: &Path, display: u32) -> Result
     if !cleared.is_empty() {
         log().info(format_args!("Cleared stale profile locks {}", cleared.join(", ")));
     }
+    // The plain window's Chromium is not the driver's, so its caches are trimmed here (D196).
+    trim_profile_caches_logged(profile_dir).await;
     reap_stale_display(display);
     Ok(())
 }

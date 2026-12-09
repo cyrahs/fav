@@ -21,3 +21,6 @@ thiserror.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 unicode-normalization.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

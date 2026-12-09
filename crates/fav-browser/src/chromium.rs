@@ -152,6 +152,12 @@ fn user_data_dir(path: &Path, cwd: &Path) -> PathBuf {
     crate::profile::resolve_path(&cwd.join(path))
 }
 
+/// The profile directory [`persistent_context_argv`] hands Chromium for `options`.
+pub fn persistent_profile_dir(options: &LaunchOptions) -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    user_data_dir(&options.user_data_dir, &cwd)
+}
+
 /// `_innerDefaultArgs`: the switches, the headless set, the sandbox, the proxy and the
 /// caller's `args`, before the profile and the DevTools transport.
 fn inner_default_args(options: &LaunchOptions) -> Vec<String> {
@@ -188,8 +194,7 @@ fn inner_default_args(options: &LaunchOptions) -> Vec<String> {
 /// replaced by [`REMOTE_DEBUGGING_ARG`] (D160). The executable is not part of it.
 pub fn persistent_context_argv(options: &LaunchOptions) -> Vec<String> {
     let mut argv = inner_default_args(options);
-    let cwd = std::env::current_dir().unwrap_or_default();
-    argv.push(format!("--user-data-dir={}", user_data_dir(&options.user_data_dir, &cwd).display()));
+    argv.push(format!("--user-data-dir={}", persistent_profile_dir(options).display()));
     argv.push(REMOTE_DEBUGGING_ARG.to_owned());
     argv.push("about:blank".to_owned());
     argv.retain(|arg| !options.ignore_default_args.contains(arg));
