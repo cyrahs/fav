@@ -433,8 +433,8 @@ without touching the login.
 #### Huangguo (黄果短剧)
 
 `web.huangguo` saves series of 黄果短剧 (huangguoai.com) for the media server's TV library: the
-signed-in account's favourites, the site's rankings and its newest uploads. It never downloads the
-site's back catalogue.
+site's rankings and its newest uploads, and the back catalogue when `backlog` is on. It never signs
+in: every request is a guest's.
 
 ```jsonc
 {
@@ -444,14 +444,11 @@ site's back catalogue.
   "excluded_tags": ["男同"],                // rankings and new series with any of these are skipped
   "backfill_days": 3,                      // new series: only those uploaded within 3 days
   "backlog": false,                        // also the older series, newest first, after the rest
-  "favorites": true,                       // the 登录态 page's account's 收藏, first
   "rankings": ["hot", "recommend", "potential"], // 热播, 推荐, 潜力 (飙升), 20 series each
-  "cache_limit_gb": 200,                   // rankings and new series waiting on the local disk
-  "favorites_cache_limit_gb": 50,          // favourites waiting on the local disk, counted apart
+  "cache_limit_gb": 200,                   // episodes waiting on the local disk for the upload
   "proxy": "http://us.proxy.svc.cluster.local", // egress for rankings, listings, details, playback
   "proxy_media": false,                    // covers and video through the proxy too; off: the CDN
                                            // shows no limits, and video filled sing-box's memory
-  "login_via_proxy": false,                // the login window, its check and the favourites list
   "max_episodes_per_run": 100,
   "thumbnails_per_run": 60,                // thumbnails owed by earlier runs taken per run; 0: none
   "sleep_request_seconds": 1.0             // between API requests
@@ -461,48 +458,31 @@ site's back catalogue.
 Every run (`25 */2 * * *` by default) queues series in this order, each once under the first list
 that names it:
 
-1. **Favourites**: `/api/users/me/collects` with the login the 登录态 page saved for 黄果短剧. The
-   site's CDN mode keeps the login token in `localStorage` (`__edge_persistent_session_v1__`) rather
-   than in its `_USER_TOKEN_` cookie, so the login window reads it from there when the cookie does not
-   come and stores it under the cookie's name. In that mode the plain routes ignore a login, so the
-   favourites list (and the 登录态 page's check, `/api/account/me`) go through the site's encrypted
-   channel, `dx150-edge-v1` (`POST /api/user/request`: a P-256 ECDH handshake, HKDF-SHA256 keys,
-   AES-256-GCM, the token as `Bearer` inside the sealed packet; `huangguo/edge.rs`). This is the only
-   request that carries the login. The site binds a login to the address it was made from, and
-   a proxy's exit address changes, so the login (the 登录态 window, its check and this list) goes
-   direct unless `login_via_proxy` is set; whichever it is, the login has to be made the same way
-   the list is read, or the site answers 401 and the login has to be made again; series details, playback
-   URLs, covers and the episode downloads go out without it. Without a login the favourites are
-   skipped; a login the site rejects (401) is marked invalid on the 登录态 page and skipped too.
-   Excluded tags do not apply to favourites.
-2. **Rankings**: `/api/ranks/{hot,recommend,potential}`.
-3. **New series**: every page of each category listing (`/api/videos/category/<route>?sort=new`,
+1. **Rankings**: `/api/ranks/{hot,recommend,potential}`.
+2. **New series**: every page of each category listing (`/api/videos/category/<route>?sort=new`,
    about 20 requests; the order is by upload time and a series that gets a new episode keeps its
    place, so the run cannot stop early). A series nobody asked for comes in only when it went up
    within `backfill_days`; the listing also finds the new episodes of every followed series.
-4. **The back catalogue**, only with `backlog` on: the older series no list brought in, in listing
+3. **The back catalogue**, only with `backlog` on: the older series no list brought in, in listing
    order (newest first), after everything above. They take what the run's episode budget and the
-   general cache limit leave, so a full cache or a spent budget stops them first; each series is
+   cache limit leave, so a full cache or a spent budget stops them first; each series is
    read once when its turn comes and is then followed like any other (`backlog` tier). Excluded
    tags apply.
 
-A followed series (a `huangguo_series` row, with the highest list it was ever in: `favorite`,
-`ranking`, `new` or `backlog`; a category listing never moves one up, a ranking or the favourites
-do) whose episode count has not moved since every playable episode was saved is
-skipped. An entry that gives no episode count (a favourites entry may give none) takes the
-count another list gives the same series; one no list counts is read every run. Each run logs the
-fields a favourites entry carries (names only), the entries that had no count, and every series
-it read without finding anything new. Each other series is read (`/api/videos/<id>`) and its missing playable episodes are
+A followed series (a `huangguo_series` row, with the highest list it was ever in: `ranking`, `new`
+or `backlog`; a category listing never moves one up, a ranking does; a `favorite` row from before
+the login was removed counts as `ranking`) whose episode count has not moved since every playable
+episode was saved is skipped. An entry that gives no episode count takes the count another list
+gives the same series; one no list counts is read every run. Each run logs the entries that had no
+count and every series it read without finding anything new. Each other series is read (`/api/videos/<id>`) and its missing playable episodes are
 downloaded one at a time: `POST /api/videos/<id>/episodes/<ep>/playback` names an AES-128 HLS
 stream, which `yt-dlp` saves (three tries, each with a fresh stream URL, since its signature
 expires). Episodes are 50–130 MB.
 
 Downloads wait in `path` until the cloud upload takes them away (CloudDrive uploads to 115 and
-deletes). Before each episode the run checks how much of its pool is still on the local disk: the
-files `huangguo` recorded that still exist (a file that is gone was uploaded and stops counting for
-good). A pool at its limit, `favorites_cache_limit_gb` for favourites and `cache_limit_gb` for the
-rest, downloads nothing more that run; the other pool goes on. `max_episodes_per_run` caps a run
-besides.
+deletes). Before each episode the run checks how much is still on the local disk: the files
+`huangguo` recorded that still exist (a file that is gone was uploaded and stops counting for good).
+At `cache_limit_gb` the run downloads nothing more. `max_episodes_per_run` caps a run besides.
 
 ```
 <path>/短剧/<series>/<series> S01E01.mp4            uploaded

@@ -1,24 +1,22 @@
-//! Huangguo (黄果短剧, huangguoai.com): series from the signed-in account's favourites, the
-//! site's rankings and its newest uploads, saved episode by episode for the media server's
-//! TV library.
+//! Huangguo (黄果短剧, huangguoai.com): series from the site's rankings and its newest
+//! uploads, saved episode by episode for the media server's TV library. Nothing here signs
+//! in: every request is a guest's.
 //!
 //! No Python origin. The site's front end reads a JSON API, which this source reads too. A
 //! run:
 //!
 //! 1. collects the series worth a look, each once, under the first list that names it:
-//!    the favourites (`/api/users/me/collects`, the only request that carries the login of
-//!    the 登录态 page), the rankings (`/api/ranks/{hot,recommend,potential}`), then every
+//!    the rankings (`/api/ranks/{hot,recommend,potential}`), then every
 //!    page of each category listing (`/api/videos/category/<route>`), which brings in a
 //!    series nobody asked for only when it went up within `backfill_days`, and finds the
 //!    new episodes of every followed series (a `huangguo_series` row). A followed series
 //!    whose episode count has not moved since every playable episode was saved is skipped;
-//!    so is one carrying an `excluded_tags` tag, unless it is a favourite;
+//!    so is one carrying an `excluded_tags` tag;
 //! 2. reads each (`/api/videos/<id>`) and downloads its missing episodes one at a time:
 //!    `POST /api/videos/<id>/episodes/<ep>/playback` names an AES-128 HLS stream that
-//!    `yt-dlp` saves, without the login. Episodes wait on the local disk until the cloud
-//!    upload takes them away, so a run stops downloading a pool's series once the files
-//!    still there reach its limit: `favorites_cache_limit_gb` for favourites,
-//!    `cache_limit_gb` for the rest. `max_episodes_per_run` caps a run besides.
+//!    `yt-dlp` saves. Episodes wait on the local disk until the cloud upload takes them
+//!    away, so a run stops downloading once the files still there reach `cache_limit_gb`.
+//!    `max_episodes_per_run` caps a run besides.
 //!
 //! Layout: `<path>/<category>/<series>/<series> S01E<ep>.<ext>`. Each series keeps the
 //! directory it was first given (`huangguo_series.dir_name`), so a renamed series keeps
@@ -48,7 +46,6 @@ use fav_net::subprocess::{Runner, SystemRunner};
 use fav_net::{ClientOptions, HttpClient, Request};
 use fav_runtime::BoxFuture;
 use fav_runtime::notifications::{NewNotification, Outbox};
-use fav_runtime::site_sessions::{self, StoredCookie, cookie_value};
 use fav_runtime::source::{JobError, Registry, Source};
 use serde_json::Value as Json;
 use sqlx::Row as _;
@@ -72,22 +69,6 @@ const THUMBNAIL_ATTEMPTS: i64 = 3;
 const RETRY_BASE_DELAY: f64 = 5.0;
 const DIR_NAME_BYTES: usize = 120;
 const BLOCK_SIZE: usize = 16;
-/// The 登录态 page's key for the site. The login only lists the account's favourites;
-/// nothing else the source requests carries it.
-pub const SESSION_SITE: &str = "huangguo";
-/// 个人中心: the page that asks a guest to sign in (account and password).
-pub const LOGIN_URL: &str = "https://huangguoai.com/profile/";
-pub const SESSION_COOKIE_URLS: [&str; 1] = ["https://huangguoai.com/"];
-/// The `HttpOnly` cookie the API reads a login from; `_LOGIN_` beside it is only a marker.
-/// In the site's CDN ("cloudfront compat") mode the login token lives in `localStorage`
-/// under [`SESSION_STORAGE_KEY`] instead, and a signed-in request only counts inside the
-/// encrypted channel (see [`edge`]); the 登录态 page stores the token under this cookie's
-/// name either way.
-pub const SESSION_COOKIE: &str = "_USER_TOKEN_";
-/// The `localStorage` record (`{"version": 1, "token": ..., "expires_at": ...}`) of that mode.
-pub const SESSION_STORAGE_KEY: &str = "__edge_persistent_session_v1__";
-const ACCOUNT_PATH: &str = "/api/account/me";
-const FAVORITES_PATH: &str = "/api/users/me/collects";
 const HTTP_UNAUTHORIZED: u16 = 401;
 /// The cache limits are in GiB.
 const GIB: u64 = 1 << 30;
@@ -154,12 +135,6 @@ fn media_proxy(cfg: &settings::Huangguo) -> &str {
     if cfg.proxy_media { &cfg.proxy } else { "" }
 }
 
-/// The proxy the login uses: the 登录态 window, its check and the favourites list. Direct
-/// unless `login_via_proxy`, since the site binds a login to the address it was made from.
-pub fn login_proxy(cfg: &settings::Huangguo) -> &str {
-    if cfg.login_via_proxy { &cfg.proxy } else { "" }
-}
-
 impl Source for Huangguo {
     fn update(&mut self) -> BoxFuture<'_, Result<(), JobError>> {
         Box::pin(async move {
@@ -169,7 +144,6 @@ impl Source for Huangguo {
                 |proxy: &str| HttpClient::new(&client_options(proxy)).map_err(|error| JobError::new("ValueError", error.to_string()));
             let api = build(&cfg.proxy)?;
             let media = build(media_proxy(&cfg))?;
-            let session = build(login_proxy(&cfg))?;
             let cache = tokio::task::spawn_blocking(|| tempfile::Builder::new().prefix("fav-huangguo-").tempdir())
                 .await
                 .map_err(|error| JobError::new("RuntimeError", error.to_string()))?
@@ -179,7 +153,6 @@ impl Source for Huangguo {
                 cfg,
                 api,
                 media,
-                session,
                 self.ctx.db.clone(),
                 Arc::new(OutboxNotifier(outbox)),
                 Arc::new(SystemRunner),
@@ -215,7 +188,6 @@ pub struct Listed {
 /// ever in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
-    Favorite,
     Ranking,
     New,
     /// The back catalogue, newest first, when `backlog` is on: series that went up before
@@ -226,7 +198,6 @@ pub enum Tier {
 impl Tier {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Favorite => "favorite",
             Self::Ranking => "ranking",
             Self::New => "new",
             Self::Backlog => "backlog",
@@ -235,39 +206,12 @@ impl Tier {
 
     pub fn parse(text: &str) -> Option<Self> {
         match text {
-            "favorite" => Some(Self::Favorite),
-            "ranking" => Some(Self::Ranking),
+            // The favourites tier left with the login (D197); its series rank with the
+            // rankings, and the next read of one stores it as `ranking`.
+            "ranking" | "favorite" => Some(Self::Ranking),
             "new" => Some(Self::New),
             "backlog" => Some(Self::Backlog),
             _ => None,
-        }
-    }
-
-    /// The cache pool its downloads count against: favourites alone, or the rest.
-    fn pool(self) -> Pool {
-        if self == Self::Favorite { Pool::Favorites } else { Pool::General }
-    }
-}
-
-/// A cache limit's share of the local disk.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Pool {
-    Favorites,
-    General,
-}
-
-impl Pool {
-    fn tiers(self) -> &'static [&'static str] {
-        match self {
-            Self::Favorites => &["favorite"],
-            Self::General => &["ranking", "new", "backlog"],
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Favorites => "favorites",
-            Self::General => "rankings and new series",
         }
     }
 }
@@ -391,30 +335,6 @@ pub fn parse_ranking(data: &Json) -> Vec<Listed> {
         .unwrap_or_default()
 }
 
-/// The field names a favourites entry carries (`video.<name>` for a nested `video`), for
-/// the run's log: names only, never values.
-pub fn favorite_fields(data: &Json) -> Vec<String> {
-    let first = data
-        .get("items")
-        .or_else(|| data.get("list"))
-        .or(Some(data))
-        .and_then(Json::as_array)
-        .and_then(|items| items.first())
-        .and_then(Json::as_object);
-    let Some(first) = first else {
-        return Vec::new();
-    };
-    let mut fields: Vec<String> = Vec::new();
-    for (name, value) in first {
-        match value.as_object() {
-            Some(nested) if name == "video" => fields.extend(nested.keys().map(|inner| format!("video.{inner}"))),
-            _ => fields.push(name.clone()),
-        }
-    }
-    fields.sort();
-    fields
-}
-
 /// The episode count each series is listed with, from whichever list gives one.
 fn episode_counts(entries: &[(Listed, Tier, Option<String>)]) -> HashMap<i64, i64> {
     let mut counts = HashMap::new();
@@ -424,19 +344,6 @@ fn episode_counts(entries: &[(Listed, Tier, Option<String>)]) -> HashMap<i64, i6
         }
     }
     counts
-}
-
-/// A favourites page's series and the page count (1 when the answer has none).
-pub fn parse_favorites(data: &Json) -> (Vec<Listed>, i64) {
-    let items = data
-        .get("items")
-        .or_else(|| data.get("list"))
-        .or(Some(data))
-        .and_then(Json::as_array)
-        .map(|items| items.iter().filter_map(parse_entry).collect())
-        .unwrap_or_default();
-    let pages = int(data.get("pagination").and_then(|pagination| pagination.get("pages"))).unwrap_or(1);
-    (items, pages)
 }
 
 /// `/api/videos/<id>`'s `data`.
@@ -820,72 +727,6 @@ impl Api {
             .header("Referer", format!("{}/", self.host))
     }
 
-    /// A POST of `body` as JSON, the way the encrypted channel takes it.
-    fn post_json(&self, path: &str, body: &Json) -> Request {
-        Request::post(self.url(path), serde_json::to_vec(body).unwrap_or_default())
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .header("Origin", self.host.clone())
-            .header("Referer", format!("{}/", self.host))
-    }
-
-    /// One POST to the encrypted channel's endpoint; its JSON answer.
-    async fn channel_post(&self, endpoint: &str, body: &Json) -> Result<Json, JobError> {
-        self.pace().await;
-        let response = self
-            .http
-            .send(self.post_json(endpoint, body))
-            .await
-            .map_err(|error| pyerr::transport_error(&error))?;
-        let status = response.status();
-        let bytes = response.bytes().await.map_err(|error| pyerr::transport_error(&error))?;
-        if status != 200 {
-            let detail = String::from_utf8_lossy(&bytes);
-            return Err(huangguo_error(format!(
-                "Huangguo {endpoint} answered HTTP {status}: {}",
-                detail.chars().take(200).collect::<String>()
-            )));
-        }
-        serde_json::from_slice(&bytes).map_err(|error| huangguo_error(format!("Huangguo {endpoint} did not answer JSON: {error}")))
-    }
-
-    /// A signed-in request: through the encrypted channel (`/api/user/request`, see [`edge`]),
-    /// the only way the site takes a login. Its `data`, after the inner answer's `status`
-    /// said 1; an inner 401 is an `Unauthorized` error carrying the site's message.
-    pub(crate) async fn signed_in_json(&self, method: &str, path: &str, session: &str) -> Result<Json, JobError> {
-        let endpoint = "/api/user/request";
-        let (private, hello) = edge::hello()?;
-        let answer = self.channel_post(endpoint, &hello).await?;
-        let channel = edge::Session::open(private, "user", &answer)?;
-        let (sequence, timestamp) = (1, channel.server_time);
-        let packet = serde_json::json!({
-            "request": {"method": method, "path": path, "body": "", "content_type": ""},
-            "authorization": format!("Bearer {session}"),
-        });
-        let call = channel.seal(sequence, timestamp, &packet)?;
-        let result = self.channel_post(endpoint, &call).await?;
-        let inner = channel.open_result(sequence, timestamp, &result)?;
-        let answer: Json = serde_json::from_slice(&inner.body).unwrap_or(Json::Null);
-        if inner.status == HTTP_UNAUTHORIZED {
-            let message = text(answer.get("msg"));
-            return Err(JobError::new(
-                "Unauthorized",
-                if message.is_empty() { "unauthorized".to_owned() } else { message },
-            ));
-        }
-        if !(200..300).contains(&inner.status) {
-            return Err(huangguo_error(format!("Huangguo {path} answered HTTP {}", inner.status)));
-        }
-        if int(answer.get("status")) != Some(1) {
-            let message = text(answer.get("msg"));
-            return Err(huangguo_error(format!(
-                "Huangguo {path} refused: {}",
-                if message.is_empty() { "status is not 1" } else { &message }
-            )));
-        }
-        Ok(answer.get("data").cloned().unwrap_or(Json::Null))
-    }
-
     fn post(&self, path: &str) -> Request {
         Request::post(self.url(path), b"{}".to_vec())
             .header("Content-Type", "application/json")
@@ -988,22 +829,6 @@ impl Api {
         Ok(parse_ranking(&self.json(&path, || self.get(&path)).await?))
     }
 
-    /// One page of the signed-in account's favourites; the only request that carries the
-    /// login. `None` when the site no longer takes the session.
-    pub(crate) async fn favorites_page(&self, session: &str, page: i64) -> Result<Option<(Vec<Listed>, i64)>, JobError> {
-        let path = format!("{FAVORITES_PATH}?page={page}&size={PAGE_SIZE}");
-        match self.signed_in_json("GET", &path, session).await {
-            Ok(data) => {
-                if page == 1 {
-                    log().info(format!("Huangguo favorites entries carry: {}", favorite_fields(&data).join(", ")));
-                }
-                Ok(Some(parse_favorites(&data)))
-            }
-            Err(error) if error.class_name() == "Unauthorized" => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
     pub(crate) async fn image_key(&self) -> Result<ImageKey, JobError> {
         let body = self
             .body(IMAGE_PROTOCOL_PATH, || {
@@ -1011,56 +836,6 @@ impl Api {
             })
             .await?;
         parse_image_protocol(&String::from_utf8_lossy(&body))
-    }
-}
-
-// ---------- the login ----------
-
-/// Whether a captured session is a live login, and for which account.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionCheck {
-    pub ok: bool,
-    pub account: String,
-    pub message: String,
-}
-
-/// `GET /api/account/me` with the session: the 登录态 page's check.
-pub async fn verify_session(cookies: &[StoredCookie], proxy: &str) -> SessionCheck {
-    verify_session_at("https://huangguoai.com", cookies, proxy).await
-}
-
-/// [`verify_session`] against another host, for tests.
-pub async fn verify_session_at(host: &str, cookies: &[StoredCookie], proxy: &str) -> SessionCheck {
-    let failed = |message: String| SessionCheck {
-        ok: false,
-        account: String::new(),
-        message,
-    };
-    let session = cookie_value(cookies, SESSION_COOKIE);
-    if session.is_empty() {
-        return failed(format!("no {SESSION_COOKIE} cookie yet; not signed in"));
-    }
-    let client = match HttpClient::new(&client_options(proxy)) {
-        Ok(client) => client,
-        Err(error) => return failed(format!("Huangguo unreachable: {error}")),
-    };
-    let api = Api::new(client, host, tokio_sleeper(), 0.0);
-    match api.signed_in_json("GET", ACCOUNT_PATH, session).await {
-        Ok(data) => {
-            let user = data.get("user").unwrap_or(&data);
-            let account = ["nickname", "username"]
-                .into_iter()
-                .map(|key| text(user.get(key)))
-                .find(|name| !name.is_empty())
-                .unwrap_or_default();
-            SessionCheck {
-                ok: true,
-                account,
-                message: String::new(),
-            }
-        }
-        Err(error) if error.class_name() == "Unauthorized" => failed(format!("Huangguo rejected the session (401 {})", error.message())),
-        Err(error) => failed(format!("Huangguo unreachable: {}", error.formatted())),
     }
 }
 
@@ -1130,8 +905,6 @@ pub(crate) struct Run {
     cfg: settings::Huangguo,
     api: Api,
     media: HttpClient,
-    /// The signed-in requests (the favourites list), through [`login_proxy`].
-    session_api: Api,
     db: Db,
     notifier: SharedNotifier,
     runner: Arc<dyn Runner>,
@@ -1149,7 +922,6 @@ impl Run {
         cfg: settings::Huangguo,
         api: HttpClient,
         media: HttpClient,
-        session: HttpClient,
         db: Db,
         notifier: SharedNotifier,
         runner: Arc<dyn Runner>,
@@ -1158,12 +930,10 @@ impl Run {
         now: DateTime<Utc>,
     ) -> Self {
         let api = Api::new(api, &cfg.host, Arc::clone(&sleeper), cfg.sleep_request_seconds);
-        let session_api = Api::new(session, &cfg.host, Arc::clone(&sleeper), cfg.sleep_request_seconds);
         Self {
             cfg,
             api,
             media,
-            session_api,
             db,
             notifier,
             runner,
@@ -1179,12 +949,8 @@ impl Run {
         format!("{}/video/{id}/", self.api.host)
     }
 
-    fn limit(&self, pool: Pool) -> u64 {
-        let gb = match pool {
-            Pool::Favorites => self.cfg.favorites_cache_limit_gb,
-            Pool::General => self.cfg.cache_limit_gb,
-        };
-        u64::try_from(gb).unwrap_or(0).saturating_mul(GIB)
+    fn limit(&self) -> u64 {
+        u64::try_from(self.cfg.cache_limit_gb).unwrap_or(0).saturating_mul(GIB)
     }
 
     /// The site's categories, read once per run; the known ones when the list cannot be read.
@@ -1254,37 +1020,6 @@ impl Run {
         Ok(listed)
     }
 
-    /// The account's favourites; `None` without a usable login (logged, never fatal).
-    async fn list_favorites(&self) -> Result<Option<Vec<Listed>>, JobError> {
-        let stored = site_sessions::load(&self.db, SESSION_SITE)
-            .await
-            .map_err(|error| JobError::new("RuntimeError", error.to_string()))?;
-        let session = stored.as_ref().map(|stored| stored.cookie(SESSION_COOKIE)).unwrap_or_default();
-        if session.is_empty() {
-            log().info("Huangguo is not signed in on the 登录态 page; skipping favorites");
-            return Ok(None);
-        }
-        let mut listed = Vec::new();
-        let mut page = 1;
-        loop {
-            let Some((items, pages)) = self.session_api.favorites_page(session, page).await? else {
-                log().warning("Huangguo rejected the saved login; sign in again on the 登录态 page. Skipping favorites");
-                if let Err(error) = site_sessions::record_check(&self.db, SESSION_SITE, false, "rejected by the favorites list (401)").await
-                {
-                    log().warning(format!("Could not mark the Huangguo login invalid: {error}"));
-                }
-                return Ok(None);
-            };
-            let empty = items.is_empty();
-            listed.extend(items);
-            if empty || page >= pages || page >= MAX_LIST_PAGES {
-                break;
-            }
-            page += 1;
-        }
-        Ok(Some(listed))
-    }
-
     /// Every followed series by id.
     async fn followed(&self) -> Result<HashMap<i64, Followed>, JobError> {
         let rows = execute(
@@ -1310,12 +1045,10 @@ impl Run {
         Ok(followed)
     }
 
-    /// The bytes a pool's downloads still hold on the local disk. A file that is gone has
-    /// been uploaded (and removed) and stops counting for good.
-    async fn usage(&self, pool: Pool) -> Result<Usage, JobError> {
-        let tiers: Vec<String> = pool.tiers().iter().map(|&tier| tier.to_owned()).collect();
-        let rows = sqlx::query("SELECT video_id, ep_num, local_path, size FROM huangguo WHERE on_disk AND tier = ANY($1)")
-            .bind(&tiers)
+    /// The bytes the downloads still hold on the local disk. A file that is gone has been
+    /// uploaded (and removed) and stops counting for good.
+    async fn usage(&self) -> Result<Usage, JobError> {
+        let rows = sqlx::query("SELECT video_id, ep_num, local_path, size FROM huangguo WHERE on_disk")
             .fetch_all(self.db.pool())
             .await
             .map_err(db_error)?;
@@ -1336,10 +1069,7 @@ impl Run {
             )
             .await?;
         }
-        Ok(Usage {
-            used,
-            limit: self.limit(pool),
-        })
+        Ok(Usage { used, limit: self.limit() })
     }
 
     async fn downloaded_episodes(&self, id: i64) -> Result<HashSet<i64>, JobError> {
@@ -1370,8 +1100,8 @@ impl Run {
              ON CONFLICT (video_id) DO UPDATE SET title = EXCLUDED.title, author = EXCLUDED.author, tags = EXCLUDED.tags, \
              plot = EXCLUDED.plot, score = EXCLUDED.score, premiered = EXCLUDED.premiered, finished = EXCLUDED.finished, \
              tier = CASE WHEN huangguo_series.tier = '' OR \
-                 (CASE EXCLUDED.tier WHEN 'favorite' THEN 0 WHEN 'ranking' THEN 1 WHEN 'new' THEN 2 ELSE 3 END) < \
-                 (CASE huangguo_series.tier WHEN 'favorite' THEN 0 WHEN 'ranking' THEN 1 WHEN 'new' THEN 2 ELSE 3 END) \
+                 (CASE EXCLUDED.tier WHEN 'ranking' THEN 0 WHEN 'new' THEN 1 ELSE 2 END) < \
+                 (CASE huangguo_series.tier WHEN 'ranking' THEN 0 WHEN 'new' THEN 1 ELSE 2 END) \
                  THEN EXCLUDED.tier ELSE huangguo_series.tier END, \
              updated_at = CURRENT_TIMESTAMP \
              RETURNING dir_name, category, tier, details_saved",
@@ -1708,19 +1438,11 @@ impl Run {
     }
 
     /// Read one series and download what it is missing, within the episode budget and the
-    /// cache limit of its pool.
-    async fn sync_series(
-        &self,
-        candidate: &Candidate,
-        budget: &mut usize,
-        usage: &mut HashMap<Pool, Usage>,
-        tally: &mut Tally,
-    ) -> Result<(), JobError> {
+    /// cache limit.
+    async fn sync_series(&self, candidate: &Candidate, budget: &mut usize, usage: &mut Usage, tally: &mut Tally) -> Result<(), JobError> {
         let listed = &candidate.listed;
         let series = self.api.series(listed.id).await?;
-        if candidate.tier != Tier::Favorite
-            && let Some(tag) = excluded_tag(&series.tags, &self.cfg.excluded_tags)
-        {
+        if let Some(tag) = excluded_tag(&series.tags, &self.cfg.excluded_tags) {
             log().info(format!("Skipping Huangguo series {} ({}): tagged {tag}", series.id, series.title));
             return Ok(());
         }
@@ -1755,11 +1477,10 @@ impl Run {
         let series_dir = Path::new(self.cfg.path.as_str())
             .join(category_dir_name(&stored.category))
             .join(&stored.dir_name);
-        let pool = stored.tier.pool();
         let mut saved = Vec::new();
         let mut failed = false;
         for episode in &pending {
-            if *budget == 0 || usage.get(&pool).is_some_and(|usage| usage.full()) {
+            if *budget == 0 || usage.full() {
                 break;
             }
             *budget -= 1;
@@ -1782,9 +1503,7 @@ impl Run {
                         local_path: path.to_string_lossy().into_owned(),
                     };
                     self.write_thumbnail(&thumb).await?;
-                    if let Some(usage) = usage.get_mut(&pool) {
-                        usage.used = usage.used.saturating_add(size);
-                    }
+                    usage.used = usage.used.saturating_add(size);
                     tally.saved += 1;
                     saved.push(episode.ep_num);
                     log().notice(format!(
@@ -1814,19 +1533,10 @@ impl Run {
         Ok(())
     }
 
-    /// Every list, in priority order (favourites, rankings, category listings); an entry
-    /// without an episode count takes the count another list gives the same series.
+    /// Every list, in priority order (rankings, then category listings); an entry without an
+    /// episode count takes the count another list gives the same series.
     async fn list_entries(&self) -> Result<Vec<(Listed, Tier, Option<String>)>, JobError> {
         let mut entries: Vec<(Listed, Tier, Option<String>)> = Vec::new();
-        if self.cfg.favorites
-            && let Some(favorites) = self.list_favorites().await?
-        {
-            log().info(format!("Huangguo favorites list {} series", favorites.len()));
-            entries.extend(favorites.into_iter().map(|listed| {
-                let category = listed.category.clone();
-                (listed, Tier::Favorite, category)
-            }));
-        }
         for kind in &self.cfg.rankings {
             match self.api.ranking(kind).await {
                 Ok(ranking) => entries.extend(ranking.into_iter().map(|listed| {
@@ -1848,8 +1558,8 @@ impl Run {
                 }
             }
         }
-        // An entry without an episode count (a favourites entry may give none) takes the count
-        // another list gives the same series, so an unchanged series is not read again.
+        // An entry without an episode count takes the count another list gives the same
+        // series, so an unchanged series is not read again.
         let counts = episode_counts(&entries);
         let mut borrowed = Vec::new();
         let mut uncounted = Vec::new();
@@ -1877,8 +1587,8 @@ impl Run {
         Ok(entries)
     }
 
-    /// Every series worth a look, favourites first, then the rankings, then new and followed
-    /// series from the category listings; each once, under the first list that names it.
+    /// Every series worth a look, the rankings first, then new and followed series from the
+    /// category listings; each once, under the first list that names it.
     async fn candidates(&self) -> Result<Vec<Candidate>, JobError> {
         let followed = self.followed().await?;
         let mut seen = HashSet::new();
@@ -1888,7 +1598,7 @@ impl Run {
             if !seen.insert(listed.id) {
                 return;
             }
-            if tier != Tier::Favorite && excluded_tag(&listed.tags, &self.cfg.excluded_tags).is_some() {
+            if excluded_tag(&listed.tags, &self.cfg.excluded_tags).is_some() {
                 excluded += 1;
                 return;
             }
@@ -1954,20 +1664,14 @@ impl Run {
         if queue.is_empty() {
             return self.backfill_thumbnails().await;
         }
-        let mut usage = HashMap::new();
-        for pool in [Pool::Favorites, Pool::General] {
-            let current = self.usage(pool).await?;
-            log().info(format!(
-                "Huangguo {} hold {:.1} of {} GiB on the local disk",
-                pool.label(),
-                bytes_gib(current.used),
-                current.limit / GIB
-            ));
-            usage.insert(pool, current);
-        }
+        let mut usage = self.usage().await?;
+        log().info(format!(
+            "Huangguo downloads hold {:.1} of {} GiB on the local disk",
+            bytes_gib(usage.used),
+            usage.limit / GIB
+        ));
         let mut budget = usize::try_from(self.cfg.max_episodes_per_run).unwrap_or(usize::MAX);
         let mut tally = Tally::default();
-        let mut reported_full = HashSet::new();
         for candidate in &queue {
             if budget == 0 {
                 log().info(format!(
@@ -1976,15 +1680,9 @@ impl Run {
                 ));
                 break;
             }
-            let pool = candidate.tier.pool();
-            if usage.get(&pool).is_some_and(|usage| usage.full()) {
-                if reported_full.insert(pool) {
-                    log().info(format!(
-                        "Huangguo {} reached their cache limit; they wait for the upload to make room",
-                        pool.label()
-                    ));
-                }
-                continue;
+            if usage.full() {
+                log().info("Huangguo reached its cache limit; the rest waits for the upload to make room");
+                break;
             }
             if let Err(error) = self.sync_series(candidate, &mut budget, &mut usage, &mut tally).await {
                 tally.failed_series += 1;
@@ -2025,8 +1723,6 @@ fn bytes_gib(bytes: u64) -> f64 {
     let value = bytes as f64 / (1_u64 << 30) as f64;
     value
 }
-
-mod edge;
 
 #[cfg(test)]
 mod tests;

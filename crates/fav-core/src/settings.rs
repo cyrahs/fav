@@ -1077,8 +1077,6 @@ fn huangguo_tags(values: Vec<String>) -> Vec<String> {
 
 /// `web.huangguo`: every series in the chosen categories of 黄果短剧 (huangguoai.com),
 /// laid out for an Emby TV library.
-// Independent switches (favourites, back catalogue, media and login egress), not a state.
-#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct Huangguo {
     pub schedule: Schedule,
@@ -1096,24 +1094,16 @@ pub struct Huangguo {
     /// Also download the older series no list brings in, newest first, after everything
     /// else, with what each run's episode budget and the cache limit leave.
     pub backlog: bool,
-    /// Download the signed-in account's favourites (收藏) first; the login only lists them.
-    pub favorites: bool,
-    /// The ranking lists to download after the favourites, before new series.
+    /// The ranking lists to download first, before new series.
     pub rankings: Vec<String>,
-    /// How many GB of downloaded episodes (rankings and new series) may wait on the local
-    /// disk for the upload; at the limit the run stops downloading them.
+    /// How many GB of downloaded episodes may wait on the local disk for the upload; at the
+    /// limit the run stops downloading.
     pub cache_limit_gb: i64,
-    /// The same for favourites, counted on their own.
-    pub favorites_cache_limit_gb: i64,
     /// Egress for the site's API; empty uses the environment's.
     pub proxy: String,
     /// Whether covers and episode streams go through `proxy` too. Off by default: the video
     /// CDN has shown no limits, and the video traffic is what fills the proxy's memory.
     pub proxy_media: bool,
-    /// Whether the login (the 登录态 window, its check and the favourites list) goes through
-    /// `proxy` too. Off by default: the site binds a login to the address it was made from,
-    /// and a proxy's exit address changes, which would sign the account out each time.
-    pub login_via_proxy: bool,
     /// How many episodes one run downloads at most; the rest wait for the next run.
     pub max_episodes_per_run: i64,
     /// How many thumbnails owed by earlier runs one run takes at most (each one stream
@@ -1142,21 +1132,14 @@ impl Model for Huangguo {
         );
         let backfill_days = fields.optional("backfill_days", || 3, after(int, positive_count("backfill_days")));
         let backlog = fields.optional("backlog", || false, boolean);
-        let favorites = fields.optional("favorites", || true, boolean);
         let rankings = fields.optional(
             "rankings",
             || HUANGGUO_RANKINGS.iter().map(|&ranking| ranking.to_owned()).collect(),
             after(list_of(stripped_string), huangguo_rankings),
         );
         let cache_limit_gb = fields.optional("cache_limit_gb", || 200, after(int, positive_count("cache_limit_gb")));
-        let favorites_cache_limit_gb = fields.optional(
-            "favorites_cache_limit_gb",
-            || 50,
-            after(int, positive_count("favorites_cache_limit_gb")),
-        );
         let proxy = fields.optional("proxy", String::new, stripped_string);
         let proxy_media = fields.optional("proxy_media", || false, boolean);
-        let login_via_proxy = fields.optional("login_via_proxy", || false, boolean);
         let max_episodes_per_run = fields.optional("max_episodes_per_run", || 100, after(int, positive_count("max_episodes_per_run")));
         let thumbnails_per_run = fields.optional("thumbnails_per_run", || 60, after(int, non_negative_count("thumbnails_per_run")));
         let sleep_request_seconds = fields.optional(
@@ -1174,13 +1157,10 @@ impl Model for Huangguo {
                     excluded_tags: excluded_tags?,
                     backfill_days: backfill_days?,
                     backlog: backlog?,
-                    favorites: favorites?,
                     rankings: rankings?,
                     cache_limit_gb: cache_limit_gb?,
-                    favorites_cache_limit_gb: favorites_cache_limit_gb?,
                     proxy: proxy?,
                     proxy_media: proxy_media?,
-                    login_via_proxy: login_via_proxy?,
                     max_episodes_per_run: max_episodes_per_run?,
                     thumbnails_per_run: thumbnails_per_run?,
                     sleep_request_seconds: sleep_request_seconds?,
@@ -1205,16 +1185,13 @@ impl Model for Huangguo {
         ));
         entries.push(("backfill_days", Value::from(self.backfill_days)));
         entries.push(("backlog", Value::Bool(self.backlog)));
-        entries.push(("favorites", Value::Bool(self.favorites)));
         entries.push((
             "rankings",
             Value::List(self.rankings.iter().map(|ranking| Value::Str(ranking.clone())).collect()),
         ));
         entries.push(("cache_limit_gb", Value::from(self.cache_limit_gb)));
-        entries.push(("favorites_cache_limit_gb", Value::from(self.favorites_cache_limit_gb)));
         entries.push(("proxy", Value::Str(self.proxy.clone())));
         entries.push(("proxy_media", Value::Bool(self.proxy_media)));
-        entries.push(("login_via_proxy", Value::Bool(self.login_via_proxy)));
         entries.push(("max_episodes_per_run", Value::from(self.max_episodes_per_run)));
         entries.push(("thumbnails_per_run", Value::from(self.thumbnails_per_run)));
         entries.push(("sleep_request_seconds", dump_float(self.sleep_request_seconds)));
