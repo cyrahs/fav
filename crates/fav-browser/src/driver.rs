@@ -45,7 +45,8 @@ use futures_util::StreamExt as _;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
-use crate::chromium::{ChromiumProcess, LaunchError, LaunchOptions, launch_argv, persistent_context_argv};
+use crate::chromium::{ChromiumProcess, LaunchError, LaunchOptions, launch_argv, persistent_context_argv, persistent_profile_dir};
+use crate::profile::trim_profile_caches_logged;
 
 /// Playwright's default navigation timeout (30 s).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -153,6 +154,9 @@ pub struct BrowserContext {
     /// For a throwaway browser: the context its pages open in, and the temporary profile
     /// that goes with the browser.
     isolated: Option<(BrowserContextId, std::sync::Mutex<Option<tempfile::TempDir>>)>,
+    /// For a persistent context: its profile directory, whose caches are trimmed once the
+    /// browser is gone (D196).
+    profile_dir: Option<std::path::PathBuf>,
 }
 
 impl std::fmt::Debug for BrowserContext {
@@ -166,16 +170,22 @@ impl std::fmt::Debug for BrowserContext {
 
 impl BrowserContext {
     /// `launch_persistent_context(...)`: start `executable` with Playwright's command line
-    /// for `launch` plus `env`, attach over CDP and apply `options` to every page.
+    /// for `launch` plus `env`, attach over CDP and apply `options` to every page. The
+    /// profile's caches are trimmed before Chromium starts and again by [`close`](Self::close)
+    /// (D196); the caller holds the profile, as it does to clear its stale locks.
     pub async fn launch(
         executable: &std::path::Path,
         launch: &LaunchOptions,
         env: &[(String, String)],
         options: ContextOptions,
     ) -> Result<Self, DriverError> {
+        let profile_dir = persistent_profile_dir(launch);
+        trim_profile_caches_logged(&profile_dir).await;
         let argv = persistent_context_argv(launch);
         let process = ChromiumProcess::spawn(executable, &argv, env, LAUNCH_TIMEOUT).await?;
-        Self::attach(process, options, None).await
+        let mut context = Self::attach(process, options, None).await?;
+        context.profile_dir = Some(profile_dir);
+        Ok(context)
     }
 
     /// `chromium.launch(headless=...)` followed by `browser.new_context(...)` (which
@@ -256,6 +266,7 @@ impl BrowserContext {
             watcher,
             endpoint,
             isolated,
+            profile_dir: None,
         })
     }
 
@@ -385,6 +396,9 @@ impl BrowserContext {
         {
             // Playwright's `tempDirectories`: removed once the browser is gone.
             let _ = profile.close();
+        }
+        if let Some(profile_dir) = &self.profile_dir {
+            trim_profile_caches_logged(profile_dir).await;
         }
     }
 }

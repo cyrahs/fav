@@ -2,11 +2,13 @@
 //!
 //! Python origin: `PROFILE_SINGLETON_FILES` and `clear_stale_profile_locks` in
 //! `src/web/rednote_browser.py`, and `profile_lock_name` in `src/web/rednote.py` (the
-//! lock a RedNote run and a 登录态 login on its profile both take).
+//! lock a RedNote run and a 登录态 login on its profile both take). The cache trimming
+//! (D196) is Rust's own.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use fav_core::logging;
 use fav_net::download::PyOsError;
 
 /// Chromium writes these into the profile and stamps them with `hostname-pid`. Every pod
@@ -34,6 +36,93 @@ pub fn clear_stale_profile_locks(user_data_dir: &Path) -> Result<Vec<String>, Py
         }
     }
     Ok(cleared)
+}
+
+/// The caches Chromium keeps in a profile, relative to its user-data directory. They are
+/// refilled from the network and the GPU as pages load; the sign-in a profile is kept for
+/// (cookies, local storage, `IndexedDB`, service workers) lives elsewhere and is never touched.
+pub const PROFILE_CACHE_DIRS: [&str; 9] = [
+    "Default/Cache",
+    "Default/Code Cache",
+    "Default/GPUCache",
+    "Default/DawnWebGPUCache",
+    "Default/DawnGraphiteCache",
+    "GraphiteDawnCache",
+    "GPUPersistentCache",
+    "GrShaderCache",
+    "ShaderCache",
+];
+
+/// A profile whose caches add up to more than this has them removed (D196). Chromium sizes
+/// its HTTP and code caches from the free space of the volume, so left alone every profile
+/// on the small `data` volume grows towards a couple of hundred MiB.
+pub const PROFILE_CACHE_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Remove the profile's caches ([`PROFILE_CACHE_DIRS`]) when together they hold more than
+/// `limit` bytes, and return how many bytes they held then; 0 when they were within it and
+/// were left alone. Safe only while no Chromium runs on the profile.
+pub fn trim_profile_caches(user_data_dir: &Path, limit: u64) -> io::Result<u64> {
+    let dirs: Vec<PathBuf> = PROFILE_CACHE_DIRS.iter().map(|dir| user_data_dir.join(dir)).collect();
+    let mut total = 0;
+    for dir in &dirs {
+        total += tree_size(dir)?;
+    }
+    if total <= limit {
+        return Ok(0);
+    }
+    for dir in &dirs {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(total)
+}
+
+/// [`trim_profile_caches`] with [`PROFILE_CACHE_LIMIT_BYTES`] off the async runtime, logged.
+/// A failure is only logged: a cache left in place costs disk space, never the run.
+pub async fn trim_profile_caches_logged(user_data_dir: &Path) {
+    let dir = user_data_dir.to_path_buf();
+    let trimmed = tokio::task::spawn_blocking(move || trim_profile_caches(&dir, PROFILE_CACHE_LIMIT_BYTES))
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|trimmed| trimmed.map_err(|error| error.to_string()));
+    let log = logging::get("browser");
+    match trimmed {
+        Ok(0) => {}
+        Ok(bytes) => {
+            let tenths_of_mib = bytes * 10 / (1024 * 1024);
+            log.info(format!(
+                "Removed {}.{} MiB of Chromium caches from {}",
+                tenths_of_mib / 10,
+                tenths_of_mib % 10,
+                user_data_dir.display()
+            ));
+        }
+        Err(error) => log.warning(format!(
+            "Could not trim the Chromium caches of {}: {error}",
+            user_data_dir.display()
+        )),
+    }
+}
+
+/// The bytes of the files under `path` (the file's own length if it is one; 0 if it does not
+/// exist). Symlinks are counted, never followed.
+fn tree_size(path: &Path) -> io::Result<u64> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return Ok(metadata.len());
+    }
+    let mut total = 0;
+    for entry in std::fs::read_dir(path)? {
+        total += tree_size(&entry?.path())?;
+    }
+    Ok(total)
 }
 
 /// `Path.expanduser().resolve()` (non-strict): `~` expanded from `HOME`, made absolute
@@ -88,7 +177,60 @@ pub fn rednote_profile_lock_name(profile_path: &Path) -> String {
 mod tests {
     use std::path::Path;
 
-    use super::{PROFILE_SINGLETON_FILES, clear_stale_profile_locks, rednote_profile_lock_name, resolve_path};
+    use super::{
+        PROFILE_CACHE_DIRS, PROFILE_SINGLETON_FILES, clear_stale_profile_locks, rednote_profile_lock_name, resolve_path,
+        trim_profile_caches,
+    };
+
+    fn write_file(path: &Path, bytes: usize) {
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+        std::fs::write(path, vec![0_u8; bytes]).expect("a file");
+    }
+
+    #[test]
+    fn caches_within_the_limit_are_kept() {
+        let profile = tempfile::tempdir().expect("a directory");
+        write_file(&profile.path().join("Default/Cache/Cache_Data/data_1"), 600);
+        write_file(&profile.path().join("Default/Code Cache/js/index"), 400);
+
+        assert_eq!(trim_profile_caches(profile.path(), 1000).expect("trimmed"), 0);
+
+        assert!(profile.path().join("Default/Cache/Cache_Data/data_1").exists());
+        assert!(profile.path().join("Default/Code Cache/js/index").exists());
+    }
+
+    #[test]
+    fn caches_over_the_limit_are_removed_and_the_sign_in_is_kept() {
+        let profile = tempfile::tempdir().expect("a directory");
+        write_file(&profile.path().join("Default/Cache/Cache_Data/data_1"), 700);
+        write_file(&profile.path().join("Default/Code Cache/js/index"), 300);
+        write_file(&profile.path().join("GrShaderCache/data_0"), 1);
+        for kept in [
+            "Default/Cookies",
+            "Default/Local Storage/leveldb/000003.log",
+            "Default/IndexedDB/x/1",
+            "Local State",
+        ] {
+            write_file(&profile.path().join(kept), 5000);
+        }
+
+        assert_eq!(trim_profile_caches(profile.path(), 1000).expect("trimmed"), 1001);
+
+        for dir in PROFILE_CACHE_DIRS {
+            assert!(!profile.path().join(dir).exists(), "{dir} is still there");
+        }
+        for kept in [
+            "Default/Cookies",
+            "Default/Local Storage/leveldb/000003.log",
+            "Default/IndexedDB/x/1",
+            "Local State",
+        ] {
+            assert!(profile.path().join(kept).exists(), "{kept} is gone");
+        }
+        // Nothing left to trim the second time, and a profile without caches is fine.
+        assert_eq!(trim_profile_caches(profile.path(), 1000).expect("trimmed"), 0);
+        assert_eq!(trim_profile_caches(&profile.path().join("missing"), 0).expect("trimmed"), 0);
+    }
 
     // py: tests/test_rednote.py::test_a_killed_chromium_does_not_lock_the_profile_forever
     #[test]

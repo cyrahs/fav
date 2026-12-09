@@ -259,7 +259,9 @@ decide whether `allow_direct_connection` is defensible here.
 **`profile_path` has to be on a volume.** It holds the cookies, localStorage, history and device
 identity; on ephemeral storage every restart means signing in again. The documented `docker run` in
 `AGENTS.md` mounts `data/`, and a Chromium profile wants real block storage — its LevelDB and SQLite
-files do not survive NFS locking.
+files do not survive NFS locking. The profile's caches (HTTP, code and GPU caches) are removed
+before and after each browser whenever together they pass 32 MiB, so a profile stays small on that
+volume; the sign-in is never touched.
 
 Signing in happens on the web UI's 登录态 page (see [Site logins](#site-logins)), not during a run.
 Its window opens **this source's own profile** (`profile_path`), through the same proxy, presented the
@@ -712,7 +714,8 @@ LiteLLM MCP gateway reaches it in-cluster, and the public hostname sits behind C
 Tools (`crates/fav-api/src/mcp/tools.rs`, queries in `crates/fav-api/src/mcp/ops.rs`):
 
 - Read: `get_runtime` (deployed git commit, build time, process start times), `list_jobs`, `list_runs`,
-  `get_run`, `read_logs` (the log files under `log/`, which survive pod restarts), `get_settings`,
+  `get_run`, `read_logs` (the log files under `log/`, which survive pod restarts; files older than 90 days
+  are removed when the process starts), `get_settings`,
   `wechat_status`, `list_wechat_events`, `site_sessions` (stored logins, never cookie values),
   `list_notifications`, `list_archive_sources`, `search_archive`.
 - Write: `run_job`, `update_settings` (partial, validated like a UI save), `retry_wechat_events`,
