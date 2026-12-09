@@ -245,10 +245,19 @@ pub fn log_file_path(dir: &Path, now: &DateTime<impl TimeZone<Offset: fmt::Displ
 pub const LOG_RETENTION_DAYS: i64 = 90;
 
 /// Remove the dated log files (`YYYYMMDD.log`) in `dir` from before `today` minus
-/// `keep_days`, and return their names, sorted. Anything else in `dir` is left alone, and a
-/// file that cannot be removed is skipped.
+/// `keep_days`, and return their names, sorted. A process appends to the file of the day it
+/// started for as long as it runs, so a file is removed only when it was also last written
+/// before that day. Anything else in `dir` is left alone, and a file that cannot be removed
+/// is skipped.
 pub fn prune_old_logs(dir: &Path, today: chrono::NaiveDate, keep_days: i64) -> Vec<String> {
     let Some(oldest_kept) = today.checked_sub_signed(chrono::TimeDelta::days(keep_days)) else {
+        return Vec::new();
+    };
+    let Some(written_before) = oldest_kept
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| midnight.and_local_timezone(Local).earliest())
+        .map(std::time::SystemTime::from)
+    else {
         return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -265,7 +274,10 @@ pub fn prune_old_logs(dir: &Path, today: chrono::NaiveDate, keep_days: i64) -> V
         let Ok(date) = chrono::NaiveDate::parse_from_str(stamp, "%Y%m%d") else {
             continue;
         };
-        if date < oldest_kept && entry.file_type().is_ok_and(|kind| kind.is_file()) && std::fs::remove_file(entry.path()).is_ok() {
+        let stale = entry
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.modified().is_ok_and(|modified| modified < written_before));
+        if date < oldest_kept && stale && std::fs::remove_file(entry.path()).is_ok() {
             removed.push(name.to_owned());
         }
     }
@@ -432,6 +444,7 @@ mod tests {
     #[test]
     fn dated_log_files_past_the_retention_are_removed() {
         let dir = tempfile::tempdir().expect("a directory");
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000); // 2025-06
         for name in [
             "20260801.log",
             "20260910.log",
@@ -441,8 +454,11 @@ mod tests {
             "2026091.log",
             "20269999.log",
         ] {
-            std::fs::write(dir.path().join(name), "x").expect("a file");
+            let file = std::fs::File::create(dir.path().join(name)).expect("a file");
+            file.set_modified(long_ago).expect("an mtime");
         }
+        // Started on 2026-08-20 and still written to since: its process is the one that kept it.
+        std::fs::write(dir.path().join("20260820.log"), "x").expect("a file");
         std::fs::create_dir(dir.path().join("rust-deploy")).expect("a directory");
         std::fs::create_dir(dir.path().join("20260101.log")).expect("a directory");
         let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 10).expect("a date");
@@ -459,6 +475,7 @@ mod tests {
             left,
             [
                 "20260101.log",
+                "20260820.log",
                 "2026091.log",
                 "20260911.log",
                 "20261209.log",
