@@ -176,21 +176,15 @@ function HuangguoForm(props: SectionFormProps) {
       <div className="subsection">
         <h4>抓什么（按这个顺序排队）</h4>
         <div className="field-grid">
-          <CheckboxField
-            label="1. 个人收藏"
-            checked={bool(props.value, 'favorites', true)}
-            onChange={(next) => set('favorites', next)}
-            hint="要先在「登录态」页登录黄果。登录只用来读收藏列表，详情、播放地址和视频下载都不带登录。收藏不受排除标签限制。"
-          />
           <CheckboxGroup
-            label="2. 榜单"
+            label="1. 榜单"
             values={list<string>(props.value, 'rankings')}
             options={HUANGGUO_RANKINGS}
             onChange={(next) => set('rankings', next)}
             hint="每个榜 20 部。"
           />
           <CheckboxGroup
-            label="3. 新片（分类）"
+            label="2. 新片（分类）"
             values={categories}
             options={HUANGGUO_CATEGORIES}
             onChange={(next) => set('categories', next)}
@@ -207,7 +201,7 @@ function HuangguoForm(props: SectionFormProps) {
             label="按时间倒序回溯旧剧"
             checked={bool(props.value, 'backlog', false)}
             onChange={(next) => set('backlog', next)}
-            hint="默认不勾。勾上后，收藏、榜单、新剧都处理完，每轮剩下的下载额度用来从新到旧补更早上架的剧；缓存满了就暂停等上传。建议先把「每轮最多下载集数」调小观察几天。"
+            hint="默认不勾。勾上后，榜单、新剧都处理完，每轮剩下的下载额度用来从新到旧补更早上架的剧；缓存满了就暂停等上传。建议先把「每轮最多下载集数」调小观察几天。"
           />
           <TagListField
             label="排除标签"
@@ -222,16 +216,10 @@ function HuangguoForm(props: SectionFormProps) {
         <h4>本地缓存上限</h4>
         <div className="field-grid">
           <NumberField
-            label="榜单+新片（GiB）"
+            label="上限（GiB）"
             value={num(props.value, 'cache_limit_gb', 200)}
             onChange={(next) => set('cache_limit_gb', next)}
-            hint="保存路径里还没被上传带走的文件超过这个量，就先停下这一档，等上传腾出空间。"
-          />
-          <NumberField
-            label="个人收藏（GiB）"
-            value={num(props.value, 'favorites_cache_limit_gb', 50)}
-            onChange={(next) => set('favorites_cache_limit_gb', next)}
-            hint="收藏单独计算，不占上面的额度。"
+            hint="保存路径里还没被上传带走的文件超过这个量，就先停下载，等上传腾出空间。"
           />
         </div>
       </div>
@@ -252,12 +240,6 @@ function HuangguoForm(props: SectionFormProps) {
             checked={bool(props.value, 'proxy_media', false)}
             onChange={(next) => set('proxy_media', next)}
             hint="默认不勾：视频 CDN 目前没有限制，视频流量走代理会把代理（sing-box）的内存撑爆。补截缩略图拉的视频片段也跟着这一项。"
-          />
-          <CheckboxField
-            label="登录态走代理"
-            checked={bool(props.value, 'login_via_proxy', false)}
-            onChange={(next) => set('login_via_proxy', next)}
-            hint="默认不勾：「登录态」页的登录窗口、登录校验和收藏列表都直连。黄果把登录绑定在登录时的出口 IP 上，代理的出口 IP 会变，走代理就得频繁重新登录。改了这一项（或在勾选时改了代理）都要重新登录一次。"
           />
           <NumberField
             label="每轮最多下载集数"
@@ -892,7 +874,7 @@ export function validateSection(section: string, value: Record<string, unknown>)
     if (list<string>(value, 'categories').length === 0) {
       issues.push('分类至少选择一个');
     }
-    if (num(value, 'cache_limit_gb', 200) < 1 || num(value, 'favorites_cache_limit_gb', 50) < 1) {
+    if (num(value, 'cache_limit_gb', 200) < 1) {
       issues.push('缓存上限至少为 1 GiB');
     }
     if (num(value, 'backfill_days', 3) < 1) {

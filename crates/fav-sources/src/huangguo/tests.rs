@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use aes::Aes128;
 use aes::cipher::{Array, BlockCipherEncrypt as _, KeyInit as _};
-use base64::Engine as _;
 use fav_core::settings::{self, Defaults as _};
 use fav_core::validate::PyPath;
 use fav_net::retry::RecordingSleeper;
@@ -76,138 +75,18 @@ fn series_json(id: i64, title: &str, tags: &[&str], episodes: &[(i64, i64)]) -> 
     })
 }
 
-/// One session of the fake encrypted channel: the shared secret, the salt and the info.
-type ChannelSession = (Vec<u8>, Vec<u8>, String);
-
-/// The session value the fake site takes as a live login.
-const GOOD_SESSION: &str = "good-session";
-
-/// The site as the tests script it: a category listing, the rankings, the favourites of the
-/// signed-in account and the series behind them.
+/// The site as the tests script it: a category listing, the rankings and the series behind
+/// them.
 #[derive(Default)]
 struct Site {
     listing: Mutex<Vec<Json>>,
     rankings: Mutex<HashMap<String, Vec<Json>>>,
-    favorites: Mutex<Vec<Json>>,
     series: Mutex<HashMap<i64, Json>>,
     refuse_playback: bool,
-    /// The encrypted channel's sessions: sid to shared secret, salt and info.
-    channel: Mutex<HashMap<String, ChannelSession>>,
-    /// Every call through the channel: the inner path and the authorization it carried.
-    channel_calls: Mutex<Vec<(String, String)>>,
-}
-
-const CHANNEL_SALT: [u8; 32] = [7; 32];
-const SERVER_TIME: i64 = 1_795_600_000;
-
-/// The inner answer to a signed-in route: the session must be the good one.
-fn signed_in_route(site: &Site, path: &str, authorization: &str) -> (u16, Json) {
-    if authorization != format!("Bearer {GOOD_SESSION}") {
-        let message = if authorization.is_empty() {
-            "unauthorized"
-        } else {
-            "invalid token"
-        };
-        return (401, json!({"data": [], "status": 0, "msg": message}));
-    }
-    let route = path.split('?').next().unwrap_or_default();
-    if route == FAVORITES_PATH {
-        let items = site.favorites.lock().expect("favorites").clone();
-        return (200, ok(&json!({"items": items, "pagination": {"page": 1, "pages": 1}})));
-    }
-    if route == ACCOUNT_PATH {
-        return (200, ok(&json!({"id": 7, "username": "tester", "nickname": "测试员"})));
-    }
-    (404, json!({"data": [], "status": 0, "msg": "not found"}))
-}
-
-/// The server side of the site's encrypted channel (`dx150-edge-v1`).
-fn channel(site: &Site, seen: &Seen) -> Reply {
-    use ring::{aead, agreement};
-
-    let body: Json = serde_json::from_slice(&seen.body).expect("channel JSON");
-    let decode = |value: &Json| {
-        base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(value.as_str().expect("text"))
-            .expect("base64url")
-    };
-    let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-    match body["type"].as_str() {
-        Some("hello") => {
-            let private =
-                agreement::EphemeralPrivateKey::generate(&agreement::ECDH_P256, &ring::rand::SystemRandom::new()).expect("server key");
-            let public = private.compute_public_key().expect("server public key");
-            let client = decode(&body["client_pub"]);
-            let shared = agreement::agree_ephemeral(
-                private,
-                &agreement::UnparsedPublicKey::new(&agreement::ECDH_P256, &client),
-                <[u8]>::to_vec,
-            )
-            .expect("agreement");
-            let mut sessions = site.channel.lock().expect("channel");
-            let sid = format!("session-{:08}", sessions.len() + 1);
-            let info = edge::info("user", "huangguoai.com", "k1", &sid);
-            sessions.insert(sid.clone(), (shared, CHANNEL_SALT.to_vec(), info));
-            Reply::json(
-                200,
-                &json!({"v": 1, "type": "hello", "kid": "k1", "sid": sid, "site": "huangguoai.com",
-                    "server_pub": encode(public.as_ref()), "salt": encode(&CHANNEL_SALT),
-                    "server_time": SERVER_TIME, "expires_at": SERVER_TIME + 300}),
-            )
-        }
-        Some("call") => {
-            let sid = body["sid"].as_str().expect("sid").to_owned();
-            let (shared, salt, info) = site.channel.lock().expect("channel").get(&sid).cloned().expect("a known session");
-            let (request_key, response_key) = edge::keys(&shared, &salt, &info).expect("keys");
-            let sequence = u32::try_from(body["seq"].as_i64().expect("seq")).expect("u32");
-            let timestamp = body["ts"].as_i64().expect("ts");
-            let mut data = decode(&body["ciphertext"]);
-            let aad = edge::additional_data(&info, "req", sequence, timestamp);
-            let plain = request_key
-                .open_in_place(edge::nonce(sequence), aead::Aad::from(aad.as_bytes()), &mut data)
-                .expect("the request decrypts");
-            let packet: Json = serde_json::from_slice(plain).expect("packet JSON");
-            let path = packet["request"]["path"].as_str().expect("path").to_owned();
-            let authorization = packet["authorization"].as_str().unwrap_or_default().to_owned();
-            site.channel_calls
-                .lock()
-                .expect("calls")
-                .push((path.clone(), authorization.clone()));
-            let (status, answer) = signed_in_route(site, &path, &authorization);
-            let inner = json!({"status": status, "headers": {"content-type": ["application/json"]},
-                "body": base64::engine::general_purpose::STANDARD.encode(serde_json::to_vec(&answer).expect("JSON"))});
-            let mut sealed = serde_json::to_vec(&inner).expect("JSON");
-            let aad = edge::additional_data(&info, "res", sequence, timestamp);
-            response_key
-                .seal_in_place_append_tag(edge::nonce(sequence), aead::Aad::from(aad.as_bytes()), &mut sealed)
-                .expect("seal");
-            Reply::json(
-                200,
-                &json!({"v": 1, "type": "result", "kid": "k1", "sid": sid, "seq": sequence, "ts": timestamp,
-                    "ciphertext": encode(&sealed)}),
-            )
-        }
-        _ => Reply::status(400),
-    }
-}
-
-fn unauthorized() -> Reply {
-    Reply::Respond {
-        status: 401,
-        headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-        body: br#"{"data":[],"status":0,"msg":"unauthorized"}"#.to_vec(),
-    }
 }
 
 fn answer(site: &Site, seen: &Seen) -> Reply {
     let path = seen.path();
-    if path == "/api/user/request" && seen.method == "POST" {
-        return channel(site, seen);
-    }
-    // The plain routes ignore any login, as the site's CDN mode does.
-    if path == FAVORITES_PATH || path == ACCOUNT_PATH {
-        return unauthorized();
-    }
     if let Some(kind) = path.strip_prefix("/api/ranks/") {
         return site.rankings.lock().expect("rankings").get(kind).map_or_else(
             || Reply::json(200, &json!({"data": [], "status": 0, "msg": "榜单不存在"})),
@@ -330,7 +209,7 @@ fn config(root: &Path) -> settings::Huangguo {
     cfg
 }
 
-/// A ranking or favourites entry, the way `/api/ranks/<type>` writes one.
+/// A ranking entry, the way `/api/ranks/<type>` writes one.
 fn entry(id: i64, title: &str, tags: &[&str], episodes: i64) -> Json {
     json!({"video_id": id, "title": title, "tags": tags, "episode_count": episodes, "cate_name": "短剧", "rank": 1})
 }
@@ -365,7 +244,6 @@ impl Harness {
             cfg,
             self.client(),
             self.client(),
-            self.client(),
             self.db.db().clone(),
             Arc::clone(&self.notifier) as SharedNotifier,
             Arc::clone(runner) as Arc<dyn Runner>,
@@ -377,19 +255,6 @@ impl Harness {
 
     fn config(&self) -> settings::Huangguo {
         config(self.root.path())
-    }
-
-    async fn sign_in(&self, session: &str) {
-        let cookie = StoredCookie {
-            name: SESSION_COOKIE.to_owned(),
-            value: session.to_owned(),
-            domain: "huangguoai.com".to_owned(),
-            path: "/".to_owned(),
-            expires: None,
-        };
-        site_sessions::save_signed_in(self.db.db(), SESSION_SITE, &[cookie], "测试员", None, &[])
-            .await
-            .expect("signed in");
     }
 
     async fn tiers(&self) -> Vec<(i64, i32, String)> {
@@ -817,16 +682,14 @@ fn site_times_are_beijing_time() {
 // ---------- favourites, rankings and the cache limits ----------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn favourites_then_rankings_then_new_series_and_only_the_list_carries_the_login() {
+async fn rankings_then_new_series_and_no_request_carries_a_login() {
     let site = two_series_site();
-    // Both went up months ago: only a list the user cares about brings them in.
-    *site.favorites.lock().expect("favorites") = vec![entry(104, "老剧", &["都市"], 1), entry(106, "收藏的男同剧", &["男同"], 1)];
+    // Went up months ago: only a ranking brings it in.
     site.rankings.lock().expect("rankings").insert(
         "hot".to_owned(),
         vec![entry(105, "热播老剧", &["都市"], 1), entry(102, "兄弟情深", &["男同"], 3)],
     );
     let harness = Harness::start(site).await;
-    harness.sign_in(GOOD_SESSION).await;
     let runner = Arc::new(FakeRunner::default());
     harness.run(harness.config(), &runner).update().await.expect("run");
 
@@ -836,8 +699,8 @@ async fn favourites_then_rankings_then_new_series_and_only_the_list_carries_the_
             .iter()
             .map(|url| url.split('/').nth(4).unwrap_or_default())
             .collect::<Vec<_>>(),
-        ["104", "106", "105", "101", "101", "103"],
-        "favourites first (a favourite is never excluded by tag), then the hot ranking, then new series"
+        ["105", "101", "101", "103"],
+        "the hot ranking first, then new series"
     );
     assert_eq!(
         harness.tiers().await,
@@ -845,61 +708,26 @@ async fn favourites_then_rankings_then_new_series_and_only_the_list_carries_the_
             (101, 1, "new".to_owned()),
             (101, 2, "new".to_owned()),
             (103, 1, "new".to_owned()),
-            (104, 1, "favorite".to_owned()),
             (105, 1, "ranking".to_owned()),
-            (106, 1, "favorite".to_owned()),
         ]
     );
     assert!(
         !harness.paths().iter().any(|path| path == "/api/videos/102"),
         "excluded in a ranking"
     );
-    // The login only ever travels inside the encrypted channel, and only for the favourites.
     assert!(
         harness
             .web
             .seen()
             .iter()
-            .all(|seen| seen.header("cookie").is_none() && seen.header("authorization").is_none())
+            .all(|seen| seen.header("cookie").is_none() && seen.header("authorization").is_none()),
+        "every request is a guest's"
     );
-    assert_eq!(
-        *harness.site.channel_calls.lock().expect("calls"),
-        [(
-            format!("{FAVORITES_PATH}?page=1&size={PAGE_SIZE}"),
-            format!("Bearer {GOOD_SESSION}")
-        )]
-    );
-    for call in runner.calls() {
-        assert!(
-            !call.iter().any(|arg| arg.contains(GOOD_SESSION)),
-            "yt-dlp never gets the login: {call:?}"
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_rejected_login_skips_the_favourites_and_marks_the_session() {
-    let site = two_series_site();
-    *site.favorites.lock().expect("favorites") = vec![entry(104, "老剧", &["都市"], 1)];
-    let harness = Harness::start(site).await;
-    harness.sign_in("expired").await;
-    let runner = Arc::new(FakeRunner::default());
-    harness.run(harness.config(), &runner).update().await.expect("run");
-    assert!(!harness.tiers().await.iter().any(|(id, _, _)| *id == 104));
-    assert_eq!(harness.tiers().await.len(), 3, "the new series still come down");
-    let stored = site_sessions::load(harness.db.db(), SESSION_SITE)
-        .await
-        .expect("load")
-        .expect("session");
-    assert_eq!(stored.status, "invalid");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_full_cache_holds_its_pool_back_until_the_upload_takes_files_away() {
-    let site = two_series_site();
-    *site.favorites.lock().expect("favorites") = vec![entry(104, "老剧", &["都市"], 1)];
-    let harness = Harness::start(site).await;
-    harness.sign_in(GOOD_SESSION).await;
+async fn a_full_cache_holds_the_downloads_back_until_the_upload_takes_files_away() {
+    let harness = Harness::start(two_series_site()).await;
     // 2 GiB of earlier downloads still wait for the upload, over a 1 GiB limit.
     let waiting = harness.root.path().join("waiting.mp4");
     std::fs::write(&waiting, b"x").expect("file");
@@ -912,7 +740,6 @@ async fn a_full_cache_holds_its_pool_back_until_the_upload_takes_files_away() {
     let runner = Arc::new(FakeRunner::default());
     let mut cfg = harness.config();
     cfg.cache_limit_gb = 1;
-    cfg.favorites_cache_limit_gb = 1;
     harness.run(cfg.clone(), &runner).update().await.expect("run");
     assert_eq!(
         harness
@@ -922,14 +749,14 @@ async fn a_full_cache_holds_its_pool_back_until_the_upload_takes_files_away() {
             .filter(|(id, _, _)| *id != 900)
             .cloned()
             .collect::<Vec<_>>(),
-        vec![(104, 1, "favorite".to_owned())],
-        "favourites have their own limit; rankings and new series wait"
+        vec![],
+        "everything waits for the upload"
     );
 
     // The upload took the file away: it stops counting, and the rest comes down.
     std::fs::remove_file(&waiting).expect("uploaded");
     harness.run(cfg, &runner).update().await.expect("next run");
-    assert_eq!(harness.tiers().await.len(), 5);
+    assert_eq!(harness.tiers().await.len(), 4);
     let on_disk: bool = sqlx::query_scalar("SELECT on_disk FROM huangguo WHERE video_id = 900")
         .fetch_one(harness.db.db().pool())
         .await
@@ -938,13 +765,17 @@ async fn a_full_cache_holds_its_pool_back_until_the_upload_takes_files_away() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_series_moves_up_to_favourite_and_never_back() {
+async fn a_series_moves_up_to_ranking_and_never_back() {
     let harness = Harness::start(two_series_site()).await;
-    harness.sign_in(GOOD_SESSION).await;
     let runner = Arc::new(FakeRunner::default());
     harness.run(harness.config(), &runner).update().await.expect("first run");
     {
-        *harness.site.favorites.lock().expect("favorites") = vec![entry(101, "巨乳妈妈", &["都市"], 3)];
+        harness
+            .site
+            .rankings
+            .lock()
+            .expect("rankings")
+            .insert("hot".to_owned(), vec![entry(101, "巨乳妈妈", &["都市"], 3)]);
         harness
             .site
             .series
@@ -953,54 +784,18 @@ async fn a_series_moves_up_to_favourite_and_never_back() {
             .insert(101, series_json(101, "巨乳妈妈", &["都市", "乱伦"], &[(1, 1), (2, 1), (3, 1)]));
     }
     harness.run(harness.config(), &runner).update().await.expect("second run");
-    harness.site.favorites.lock().expect("favorites").clear();
+    harness.site.rankings.lock().expect("rankings").clear();
     harness.run(harness.config(), &runner).update().await.expect("third run");
     let tier: String = sqlx::query_scalar("SELECT tier FROM huangguo_series WHERE video_id = 101")
         .fetch_one(harness.db.db().pool())
         .await
         .expect("tier");
-    assert_eq!(tier, "favorite");
-    assert!(harness.tiers().await.contains(&(101, 3, "favorite".to_owned())));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn the_login_page_checks_the_session_through_the_encrypted_channel() {
-    let site = Arc::new(Site::default());
-    let shared = Arc::clone(&site);
-    let web = FakeWeb::start(move |seen| answer(&shared, seen)).await;
-    let cookie = |value: &str| StoredCookie {
-        name: SESSION_COOKIE.to_owned(),
-        value: value.to_owned(),
-        domain: "huangguoai.com".to_owned(),
-        path: "/".to_owned(),
-        expires: None,
-    };
-    let host = "http://huangguoai.test";
-    let live = verify_session_at(host, &[cookie(GOOD_SESSION)], &web.proxy).await;
-    assert_eq!((live.ok, live.account.as_str()), (true, "测试员"), "{live:?}");
-    let stale = verify_session_at(host, &[cookie("expired")], &web.proxy).await;
-    assert!(!stale.ok, "{stale:?}");
-    assert_eq!(stale.message, "Huangguo rejected the session (401 invalid token)");
-    assert_eq!(
-        *site.channel_calls.lock().expect("calls"),
-        [
-            (ACCOUNT_PATH.to_owned(), format!("Bearer {GOOD_SESSION}")),
-            (ACCOUNT_PATH.to_owned(), "Bearer expired".to_owned())
-        ]
-    );
-    assert!(
-        web.seen()
-            .iter()
-            .all(|seen| seen.path() == "/api/user/request" && seen.header("authorization").is_none())
-    );
-    let before = web.seen().len();
-    let none = verify_session_at(host, &[], &web.proxy).await;
-    assert!(!none.ok);
-    assert_eq!(web.seen().len(), before, "no request without a session cookie");
+    assert_eq!(tier, "ranking");
+    assert!(harness.tiers().await.contains(&(101, 3, "ranking".to_owned())));
 }
 
 #[test]
-fn rankings_and_favourites_read_their_entries() {
+fn rankings_read_their_entries() {
     let ranking = parse_ranking(&json!({"items": [
         {"video_id": 117, "title": "高三爱情故事", "tags": ["校园"], "episode_count": 48, "cate_name": "短剧", "rank": 1},
         {"title": "no id"},
@@ -1010,11 +805,6 @@ fn rankings_and_favourites_read_their_entries() {
         (ranking[0].id, ranking[0].episode_count, ranking[0].category.as_deref()),
         (117, 48, Some("短剧"))
     );
-    let (favorites, pages) =
-        parse_favorites(&json!({"items": [{"id": 9, "video": {"id": 12, "title": "神瞳觉醒"}}], "pagination": {"pages": 2}}));
-    assert_eq!((favorites[0].id, favorites[0].title.as_str(), pages), (12, "神瞳觉醒", 2));
-    let (bare, pages) = parse_favorites(&json!([{"id": 5, "title": "x"}]));
-    assert_eq!((bare[0].id, pages), (5, 1));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1041,16 +831,12 @@ async fn an_in_house_series_goes_into_the_folder_of_its_type() {
 }
 
 #[test]
-fn the_login_goes_direct_unless_asked_to_use_the_proxy() {
+fn media_goes_direct_unless_asked_to_use_the_proxy() {
     let mut cfg = settings::Huangguo::defaults();
     cfg.proxy = "http://us.proxy.svc.cluster.local".to_owned();
-    assert!(!cfg.login_via_proxy, "off by default");
-    assert_eq!(login_proxy(&cfg), "");
-    assert_eq!(media_proxy(&cfg), "", "media goes direct by default too");
+    assert_eq!(media_proxy(&cfg), "", "direct by default");
     cfg.proxy_media = true;
     assert_eq!(media_proxy(&cfg), "http://us.proxy.svc.cluster.local");
-    cfg.login_via_proxy = true;
-    assert_eq!(login_proxy(&cfg), "http://us.proxy.svc.cluster.local");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1147,7 +933,7 @@ async fn a_run_keeps_the_details_the_poster_and_a_thumbnail_per_episode_in_the_d
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn thumbnails_owed_after_the_upload_come_from_the_stream_without_the_login() {
+async fn thumbnails_owed_after_the_upload_come_from_the_stream() {
     let harness = Harness::start(two_series_site()).await;
     let runner = Arc::new(FakeRunner {
         fail_thumbnails: true,
@@ -1160,7 +946,6 @@ async fn thumbnails_owed_after_the_upload_come_from_the_stream_without_the_login
         std::fs::remove_file(path).expect("uploaded");
     }
 
-    harness.sign_in(GOOD_SESSION).await;
     let runner = Arc::new(FakeRunner::default());
     let mut cfg = config(harness.root.path());
     cfg.proxy = "http://us.proxy.svc.cluster.local".to_owned();
@@ -1184,15 +969,6 @@ async fn thumbnails_owed_after_the_upload_come_from_the_stream_without_the_login
             .any(|pair| pair == ["-http_proxy", "http://us.proxy.svc.cluster.local"])
     );
     assert_eq!(harness.images().await.len(), 5);
-    // The playback requests carry no login.
-    assert!(
-        harness
-            .web
-            .seen()
-            .iter()
-            .filter(|seen| seen.path().ends_with("/playback"))
-            .all(|seen| seen.header("cookie").is_none() && seen.header("authorization").is_none())
-    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1254,44 +1030,30 @@ async fn thumbnails_per_run_bounds_the_backfill_and_zero_takes_none() {
     assert_eq!(harness.images().await.len(), 2 + 3, "posters and every thumbnail");
 }
 
-// ---------- favourites without an episode count ----------
+// ---------- entries without an episode count ----------
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_favourite_without_an_episode_count_borrows_the_listing_count_and_is_not_read_again() {
+async fn an_entry_without_an_episode_count_borrows_the_listing_count_and_is_not_read_again() {
     let harness = Harness::start(two_series_site()).await;
-    // A favourites entry the way the site may write one: the series nested, no episode count.
-    *harness.site.favorites.lock().expect("favorites") =
-        vec![json!({"id": 9, "video": {"id": 101, "title": "巨乳妈妈", "tags": ["都市"]}})];
-    harness.sign_in(GOOD_SESSION).await;
+    // A ranking entry that does not say how many episodes the series has.
+    harness.site.rankings.lock().expect("rankings").insert(
+        "hot".to_owned(),
+        vec![json!({"video_id": 101, "title": "巨乳妈妈", "tags": ["都市"]})],
+    );
     let runner = Arc::new(FakeRunner::default());
     harness.run(harness.config(), &runner).update().await.expect("first run");
-    assert_eq!(
-        harness
-            .tiers()
-            .await
-            .iter()
-            .find(|(id, _, _)| *id == 101)
-            .map(|(_, _, tier)| tier.as_str()),
-        Some("favorite")
-    );
+    assert_eq!(harness.series_tier(101).await, "ranking");
     assert_eq!(harness.series_row(101).await.1, 2, "the count the category listing gives");
 
-    // Nothing changed: the favourite is skipped like any unchanged series.
+    // Nothing changed: the series is skipped like any unchanged one.
     let seen_before = harness.web.seen().len();
     harness.run(harness.config(), &runner).update().await.expect("second run");
     assert!(
         !harness.web.seen()[seen_before..]
             .iter()
             .any(|seen| seen.path() == "/api/videos/101"),
-        "the favourite is not read again"
+        "the series is not read again"
     );
-}
-
-#[test]
-fn favourite_fields_name_the_nested_video_fields_and_never_a_value() {
-    let fields = favorite_fields(&json!({"items": [{"id": 9, "created_at": "x", "video": {"id": 12, "title": "神瞳觉醒"}}]}));
-    assert_eq!(fields, ["created_at", "id", "video.id", "video.title"]);
-    assert!(favorite_fields(&json!({"items": []})).is_empty());
 }
 
 // ---------- the back catalogue ----------
