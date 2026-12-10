@@ -1255,19 +1255,16 @@ impl Run {
     /// A poster the site does not serve yet is tried again at the next run, up to
     /// `POSTER_TRIES` runs in a row; after that only when the series is read anyway (D201).
     async fn save_details(&self, series: &Series, stored: &Stored) -> Result<(), JobError> {
-        let error = match self.saved_poster(series).await {
-            Ok(_) => {
-                if !stored.details_saved {
-                    execute(
-                        &self.db,
-                        "UPDATE huangguo_series SET details_saved = TRUE, poster_misses = 0 WHERE video_id = $1",
-                        vec![Param::from(series.id)],
-                    )
-                    .await?;
-                }
-                return Ok(());
+        let Err(error) = self.saved_poster(series).await else {
+            if !stored.details_saved {
+                execute(
+                    &self.db,
+                    "UPDATE huangguo_series SET details_saved = TRUE, poster_misses = 0 WHERE video_id = $1",
+                    vec![Param::from(series.id)],
+                )
+                .await?;
             }
-            Err(error) => error,
+            return Ok(());
         };
         if stored.details_saved {
             log().info(format!(

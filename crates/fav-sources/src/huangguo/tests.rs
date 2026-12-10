@@ -938,7 +938,7 @@ async fn a_poster_missing_for_twelve_runs_waits_for_the_next_episode() {
     // The twelfth miss: given up on, so the next run leaves the series alone.
     harness.run(harness.config(), &runner).update().await.expect("twelfth miss");
     assert!(harness.details(101).await.4, "no longer owed");
-    assert_eq!(poster_misses(&harness, 101).await, POSTER_TRIES as i32);
+    assert_eq!(poster_misses(&harness, 101).await, i32::try_from(POSTER_TRIES).expect("tries"));
     let seen = harness.web.seen().len();
     harness.run(harness.config(), &runner).update().await.expect("quiet run");
     assert!(!reads_series(&harness, seen, 101));
