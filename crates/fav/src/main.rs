@@ -152,6 +152,7 @@ impl Base {
             mcp,
         )
         .map_err(|message| WorkerError::Exit(Some(message)))?;
+        state.photosets.spawn_scanner();
         Ok((config, Arc::new(state)))
     }
 }

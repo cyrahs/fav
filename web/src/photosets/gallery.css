@@ -1,0 +1,429 @@
+/* The 写真 gallery (home page), a set's page and the viewer. */
+
+.gallery {
+  max-width: 1880px;
+  margin: 0 auto;
+  padding: 0 16px 64px;
+}
+
+.ps-top {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  background: color-mix(in srgb, var(--bg) 92%, transparent);
+  backdrop-filter: blur(8px);
+}
+
+.ps-top .brand {
+  color: var(--text);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.ps-search[type='search'] {
+  flex: 0 1 360px;
+}
+
+.ps-select {
+  flex: none;
+  width: auto;
+  max-width: 40vw;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 8px;
+}
+
+.ps-spacer {
+  flex: 1;
+}
+
+.ps-settings,
+.ps-nav,
+.topbar-home {
+  color: var(--muted);
+  padding: 6px 10px;
+  border-radius: 6px;
+  white-space: nowrap;
+}
+
+.ps-settings:hover,
+.ps-nav:hover,
+.topbar-home:hover {
+  background: var(--surface-2);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.topbar .brand {
+  color: var(--text);
+}
+.topbar .brand:hover {
+  text-decoration: none;
+}
+
+.ps-brands {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0 8px;
+  scrollbar-width: thin;
+}
+
+.ps-brands button {
+  flex: none;
+  background: var(--surface-2);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 12px;
+  white-space: nowrap;
+}
+
+.ps-brands button span {
+  opacity: 0.7;
+  margin-left: 2px;
+  font-size: 12px;
+}
+
+.ps-brands button.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.ps-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+button.link {
+  background: none;
+  border: 0;
+  padding: 0;
+  color: var(--accent);
+  font-size: 13px;
+}
+
+/* ---- the virtual grid ---- */
+
+.ps-grid {
+  position: relative;
+  contain: strict;
+  width: 100%;
+}
+
+.ps-cell {
+  position: absolute;
+  top: 0;
+  left: 0;
+  will-change: transform;
+}
+
+.ps-card {
+  display: block;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.ps-card:hover {
+  text-decoration: none;
+}
+
+.ps-cover {
+  position: relative;
+  overflow: hidden;
+  border-radius: 8px;
+  background-color: var(--surface-2);
+  background-size: cover;
+  background-position: center;
+}
+
+.ps-cover img,
+.ps-cover video,
+.ps-tile img,
+.ps-tile video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.ps-cover img,
+.ps-tile img {
+  opacity: 0;
+  transition: opacity 0.2s ease;
+}
+
+.ps-cover img.loaded,
+.ps-tile img.loaded {
+  opacity: 1;
+}
+
+.ps-card:hover .ps-cover img.loaded {
+  transform: scale(1.03);
+  transition:
+    opacity 0.2s ease,
+    transform 0.35s ease;
+}
+
+.ps-badges {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  display: flex;
+  gap: 4px;
+}
+
+.ps-badge {
+  background: rgb(0 0 0 / 0.6);
+  color: #fff;
+  font-size: 11px;
+  line-height: 1;
+  padding: 4px 6px;
+  border-radius: 4px;
+}
+
+.ps-tile .ps-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+}
+
+.ps-caption {
+  height: 46px;
+  padding: 5px 2px 0;
+  overflow: hidden;
+}
+
+.ps-caption-main {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ps-caption-sub {
+  display: flex;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.ps-card.skeleton .ps-cover {
+  animation: ps-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes ps-pulse {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* ---- a set ---- */
+
+.ps-title {
+  font-size: 20px;
+  margin: 4px 0 6px;
+  word-break: break-word;
+}
+
+.ps-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  color: var(--muted);
+  margin-bottom: 14px;
+}
+
+.ps-justified {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ps-row {
+  display: flex;
+  gap: 6px;
+}
+
+.ps-tile {
+  position: relative;
+  flex: none;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  overflow: hidden;
+  background-color: var(--surface-2);
+  background-size: cover;
+  background-position: center;
+  cursor: zoom-in;
+}
+
+.ps-foot {
+  margin-top: 24px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ---- the viewer ---- */
+
+.ps-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: #000;
+  color: #eee;
+  touch-action: pan-y;
+}
+
+.ps-stage {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.ps-stage.zoom {
+  display: block;
+  overflow: auto;
+  touch-action: auto;
+}
+
+.ps-zoomed {
+  display: block;
+  margin: auto;
+  max-width: none;
+  cursor: zoom-out;
+}
+
+.ps-frame {
+  position: relative;
+  flex: none;
+}
+
+.ps-frame img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.ps-frame img + img {
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+
+.ps-frame img.loaded {
+  opacity: 1;
+}
+
+.ps-viewer-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  background: linear-gradient(rgb(0 0 0 / 0.65), transparent);
+  transition: opacity 0.2s ease;
+}
+
+.ps-viewer.bare .ps-viewer-bar,
+.ps-viewer.bare .ps-arrow {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.ps-viewer-bar button {
+  padding: 5px 12px;
+}
+
+.ps-viewer-bar .ghost {
+  color: #eee;
+  border-color: rgb(255 255 255 / 0.25);
+}
+
+.ps-counter {
+  font-variant-numeric: tabular-nums;
+}
+
+.ps-file {
+  color: #aaa;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.ps-download {
+  color: #ccc;
+}
+
+.ps-arrow {
+  position: absolute;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 48px;
+  height: 96px;
+  background: rgb(0 0 0 / 0.25);
+  color: #fff;
+  font-size: 36px;
+  line-height: 1;
+  border: 0;
+  border-radius: 6px;
+  opacity: 0.6;
+}
+
+.ps-arrow:hover {
+  opacity: 1;
+  background: rgb(0 0 0 / 0.45);
+}
+
+.ps-arrow.left {
+  left: 8px;
+}
+
+.ps-arrow.right {
+  right: 8px;
+}
+
+@media (max-width: 560px) {
+  .gallery {
+    padding: 0 8px 48px;
+  }
+  .ps-top {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ps-search[type='search'] {
+    order: 5;
+    flex: 1 0 100%;
+  }
+  .ps-arrow {
+    display: none;
+  }
+  .ps-file {
+    display: none;
+  }
+}

@@ -114,6 +114,7 @@ impl Harness {
             azurlane_origin: Arc::new(FakeOriginProbe::default()),
             rednote_proxy: Arc::new(FakeRedNoteProbe::default()),
             zhihu_collections: Arc::new(FakeZhihuCollections::default()),
+            photosets: crate::photosets::Photosets::new(None, database.db().clone()),
         };
         Self { database, state }
     }

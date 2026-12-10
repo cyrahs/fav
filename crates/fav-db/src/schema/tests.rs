@@ -32,7 +32,7 @@ async fn creates_exactly_what_python_creates() {
     let extra: Vec<&String> = have.iter().filter(|line| !want.contains(line)).collect();
     assert!(missing.is_empty() && extra.is_empty(), "missing: {missing:#?}\nextra: {extra:#?}");
     assert_eq!(have, want);
-    assert_eq!(want.iter().filter(|line| line.starts_with("table ")).count(), 49);
+    assert_eq!(want.iter().filter(|line| line.starts_with("table ")).count(), 50);
     database.drop_database().await;
 }
 
@@ -153,7 +153,7 @@ fn schema_script_adds_columns_before_indexing_them() {
     let alters = added_columns(SCHEMA_SQL);
     assert!(alters.len() > 40, "{alters:?}");
     let indexes = created_indexes(SCHEMA_SQL);
-    assert_eq!(indexes.len(), 13, "{indexes:?}");
+    assert_eq!(indexes.len(), 15, "{indexes:?}");
     assert!(
         indexes
             .iter()
@@ -172,7 +172,7 @@ fn schema_script_adds_columns_before_indexing_them() {
 #[test]
 fn every_statement_is_idempotent() {
     let statements = split_statements(SCHEMA_SQL);
-    assert_eq!(statements.len(), 49 + 47 + 13, "tables, added columns, indexes");
+    assert_eq!(statements.len(), 50 + 47 + 15, "tables, added columns, indexes");
     for statement in statements {
         let code: Vec<&str> = statement
             .lines()

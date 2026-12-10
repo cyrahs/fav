@@ -702,6 +702,31 @@ CREATE TABLE IF NOT EXISTS huangguo_images (
     PRIMARY KEY (video_id, ep_num)
 );
 
+-- The 写真 photo-set library (`fav-api/src/photosets.rs`): one row per set directory under
+-- the derived-files root that holds a `set.json` (written by nas-gitops `apps/photosets`),
+-- with the summary the gallery lists. The API's scanner keeps it in step with the files by
+-- the `set.json` mtime and size; `id` stays the same while the set's directory exists.
+CREATE TABLE IF NOT EXISTS photoset (
+    id BIGSERIAL PRIMARY KEY,
+    rel TEXT NOT NULL UNIQUE,
+    brand TEXT NOT NULL,
+    brand_name TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    issue INTEGER,
+    set_date TEXT NOT NULL DEFAULT '',
+    models JSONB NOT NULL DEFAULT '[]',
+    image_count INTEGER NOT NULL DEFAULT 0,
+    video_count INTEGER NOT NULL DEFAULT 0,
+    bytes BIGINT NOT NULL DEFAULT 0,
+    cover JSONB NOT NULL DEFAULT '{}',
+    preview_video TEXT NOT NULL DEFAULT '',
+    search TEXT NOT NULL DEFAULT '',
+    derived_at TIMESTAMPTZ,
+    file_mtime_ns BIGINT NOT NULL DEFAULT 0,
+    file_size BIGINT NOT NULL DEFAULT 0,
+    indexed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 -- ============================================================================
 -- Columns added after a table was first created, for databases that predate them
 -- ============================================================================
@@ -791,3 +816,7 @@ CREATE INDEX IF NOT EXISTS azurlane_models_retry_idx ON azurlane_models (next_re
 CREATE INDEX IF NOT EXISTS azurlane_assets_sha256_size_idx ON azurlane_assets (sha256, size);
 CREATE INDEX IF NOT EXISTS azurlane_assets_status_retry_idx ON azurlane_assets (status, next_retry_at);
 CREATE INDEX IF NOT EXISTS azurlane_model_assets_model_id_idx ON azurlane_model_assets (model_id);
+
+-- fav-api/src/photosets.rs
+CREATE INDEX IF NOT EXISTS photoset_brand_issue_idx ON photoset (brand, issue);
+CREATE INDEX IF NOT EXISTS photoset_derived_at_idx ON photoset (derived_at);

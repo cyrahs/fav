@@ -35,6 +35,7 @@ the `app_settings` table and is edited from the web UI.
 | `CREDENTIAL_CLIENTS` | no | empty | Services allowed to read a stored login from `GET /api/v2/credentials/{site}` (see [Sharing a login](#sharing-a-login-with-other-services)) |
 | `LOG_LEVEL` | no | `INFO` | `DEBUG` makes a run explain itself — every intercepted request, and the *shape* of the payloads a source parses (key names and types, never values) |
 | `TZ` | no | `UTC` | Scheduler timezone |
+| `PHOTOSETS_ROOT` | no | `/app/photosets` | The 写真 derivatives the home page shows (see [Photo sets](#photo-sets-写真)); empty turns the gallery off |
 
 `API_TOKEN` is mandatory: an empty token would leave the settings API of a freshly provisioned
 instance world-writable. See `.env.example`.
@@ -544,7 +545,10 @@ the first time and by the `Huangguo` id it stores after. See `emby-plugin/README
 ## Web UI
 
 `web/` is a React + TypeScript + Vite front end served by fav from `web/dist` when that directory
-exists (API-only otherwise). Pages: overview, archive records, jobs, site logins (登录态), settings.
+exists (API-only otherwise). The home page (`/`) is the 写真 photo-set gallery (see
+[Photo sets](#photo-sets-写真)); fav's own pages sit under `/settings` with a tab bar: overview
+(`/settings`), archive records (`/settings/records`), jobs, site logins (登录态) and settings
+(`/settings/config`). The old addresses `/records`, `/jobs` and `/logins` redirect there.
 Cron fields show a live natural-language description of the expression.
 
 The jobs page owns `cron`, `enabled` and `notify` for every source, plus manual 立即运行. Sources with an
@@ -571,6 +575,35 @@ npm run build   # emits web/dist, which the API then serves at /
 
 Log in with `API_TOKEN`; it is kept in `localStorage` for 30 days, renewed on use, and dropped on logout
 or on the first 401/403 from the API.
+
+### Photo sets (写真)
+
+The home page browses the photo sets that nas-gitops `apps/photosets` (`photoset-derive`) prepares from
+`/115/collection/photosets/<brand>/<set>/` on 115: per set a `set.json` (schema `photoset/1`: title,
+brand, issue, date, models, and each file's size, dimensions and ThumbHash placeholder), `t/<file>.avif`
+(640 px wide), `p/<file>.avif` (2048 px long edge) and, for a video, `v/<file>.mp4` (a short preview).
+They live on their own volume, mounted read-only into fav at `PHOTOSETS_ROOT` (`/app/photosets`).
+
+- The API indexes the volume into the `photoset` table: at start and every two minutes it walks
+  `<root>/<brand>/<set>/set.json`, reads again the ones whose mtime or size changed, and drops the sets
+  whose directory is gone (not when the whole root is empty, which is an unmounted volume, nor under a
+  brand directory it cannot list). 刷新索引 on the page, or `POST /api/v2/photosets/rescan`, scans now.
+- `GET /api/v2/photosets/library` (brands, totals, file URL prefixes, scan state), `GET /api/v2/photosets`
+  (`brand`, `q` — every word must appear in title, models, brand or id — `sort` = `new`, `old`, `issue`,
+  `issue_asc`, `date`, `images` or `random` with a `seed`, `offset`, `limit` ≤ 500) and
+  `GET /api/v2/photosets/{id}` (every file, and the previous and next set of the brand by issue). These
+  are served but not in the OpenAPI document (D199).
+- Files are not fav's job: the page loads derivatives from `/photosets/d/<brand>/<set>/{t,p,v}/<file>`
+  and originals, only when 原图, 下载 or 播放原视频 is clicked, from `/photosets/o/<brand>/<set>/<file>`. In
+  the cluster the HTTPRoute sends `/photosets/` to an nginx beside the volume and CloudDrive
+  (nas-gitops `apps/photosets`). When a request for `/photosets/d/...` reaches fav anyway (development,
+  the page smoke test) fav serves the derivative itself; originals it cannot reach.
+- The gallery renders only the rows in view and fetches the pages they need (120 sets a page), so any
+  position of a library of tens of thousands of sets opens at once; a set's page lays its images out in
+  justified rows from the stored dimensions (no reflow while they load) with ThumbHash placeholders; the
+  viewer shows the thumbnail at once, the 2048 px preview over it and preloads the neighbours. Keys:
+  ←/→ (or A/D, space), Home/End, O for the original, Esc; on a set's page `[` and `]` step between issues.
+  Hovering a set with a video plays its preview.
 
 ### Site logins
 
@@ -657,6 +690,7 @@ Protected endpoints:
 - `PUT /api/v2/settings/{section}`
 - `GET /api/v2/site-sessions`
 - `GET /api/v2/zhihu/collections`
+- `GET /api/v2/photosets/library`, `GET /api/v2/photosets`, `GET /api/v2/photosets/{id}`, `POST /api/v2/photosets/rescan`
 - `POST /api/v2/site-sessions/{site}/login`
 - `DELETE /api/v2/site-sessions/login`
 - `POST /api/v2/notifications/telegram/test`

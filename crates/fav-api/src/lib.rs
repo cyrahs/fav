@@ -51,6 +51,7 @@ pub mod mcp;
 pub mod nikke;
 pub mod openapi;
 pub mod params;
+pub mod photosets;
 pub mod router;
 pub mod site_logins;
 mod spine;
@@ -111,6 +112,8 @@ pub struct ApiState {
     pub zhihu_collections: Arc<dyn ListZhihuCollections>,
     /// The 登录态 page's browser logins (`app.state.browser_login`), closed on shutdown.
     pub browser_login: Arc<BrowserLoginManager>,
+    /// The 写真 photo-set library the home page shows (`/api/v2/photosets`, D199).
+    pub photosets: photosets::Photosets,
 }
 
 impl std::fmt::Debug for ApiState {
@@ -165,6 +168,7 @@ impl ApiState {
                 Arc::clone(&settings),
             )))),
             browser_login: Arc::new(default_browser_login(&db_for_logins, &settings)),
+            photosets: photosets::Photosets::from_env(db_for_logins.clone()),
             settings,
         })
     }

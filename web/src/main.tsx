@@ -5,6 +5,7 @@ import { BrowserRouter } from 'react-router-dom';
 import { App } from './App';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import './index.css';
+import './photosets/gallery.css';
 
 const queryClient = new QueryClient({
   defaultOptions: {

@@ -84,6 +84,11 @@ pub(crate) enum Endpoint {
     TestRedNoteProxy,
     /// Not in Python's contract: the Zhihu collections to tick in `web.zhihu` (D189).
     ListZhihuCollections,
+    /// Not in Python's contract: the 写真 library the home page shows (D199).
+    GetPhotosetLibrary,
+    ListPhotosets,
+    GetPhotoset,
+    RescanPhotosets,
     ListArchiveSources,
     ListArchiveItems,
     ListHanime1Videos,
@@ -241,6 +246,26 @@ const ROUTES: &[Route] = &[
         path: "/api/v2/zhihu/collections",
         methods: GET,
         endpoint: Endpoint::ListZhihuCollections,
+    },
+    Route {
+        path: "/api/v2/photosets/library",
+        methods: GET,
+        endpoint: Endpoint::GetPhotosetLibrary,
+    },
+    Route {
+        path: "/api/v2/photosets/rescan",
+        methods: POST,
+        endpoint: Endpoint::RescanPhotosets,
+    },
+    Route {
+        path: "/api/v2/photosets",
+        methods: GET,
+        endpoint: Endpoint::ListPhotosets,
+    },
+    Route {
+        path: "/api/v2/photosets/{photoset_id}",
+        methods: GET,
+        endpoint: Endpoint::GetPhotoset,
     },
     Route {
         path: "/api/v2/archive/sources",
@@ -431,6 +456,10 @@ impl Endpoint {
                 | Self::TestAzurLaneProxy
                 | Self::TestRedNoteProxy
                 | Self::ListZhihuCollections
+                | Self::GetPhotosetLibrary
+                | Self::ListPhotosets
+                | Self::GetPhotoset
+                | Self::RescanPhotosets
                 | Self::ListArchiveSources
                 | Self::ListArchiveItems
                 | Self::ListHanime1Videos
@@ -606,6 +635,10 @@ pub async fn handle(state: &ApiState, request: Request) -> Response {
 async fn route(state: &ApiState, request: &Request) -> Result<Response, ApiError> {
     // The Emby plugin's read-only routes, outside the documented API (`huangguo_media`).
     if let Some(answer) = crate::huangguo_media::answer(state, request).await {
+        return answer;
+    }
+    // The photo-set derivatives, when no nginx in front of fav answered them (D199).
+    if let Some(answer) = crate::photosets::answer_file(state, request).await {
         return answer;
     }
     match resolve(state, &request.method, &request.path) {

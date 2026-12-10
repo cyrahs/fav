@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
-import { NavLink, Navigate, Route, Routes } from 'react-router-dom';
+import { Link, NavLink, Navigate, Outlet, Route, Routes } from 'react-router-dom';
 import { TOKEN_TTL_DAYS, clearToken, getToken, onUnauthorized, setToken, verifyToken } from './api/client';
 import { Logo } from './components/Logo';
 import { JobsPage } from './pages/Jobs';
+import { GalleryPage } from './pages/Gallery';
 import { LoginsPage } from './pages/Logins';
 import { OverviewPage } from './pages/Overview';
+import { PhotoSetPage } from './pages/PhotoSet';
 import { RecordsPage } from './pages/Records';
 import { SettingsPage } from './pages/Settings';
 
@@ -57,6 +59,38 @@ function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }) {
   );
 }
 
+function SettingsLayout({ onLogout }: { onLogout: () => void }) {
+  return (
+    <div className="app">
+      <header className="topbar">
+        <Link to="/" className="brand" title="回到写真">
+          <Logo />
+          fav
+        </Link>
+        <nav>
+          <NavLink to="/settings" end>
+            概览
+          </NavLink>
+          <NavLink to="/settings/records">记录</NavLink>
+          <NavLink to="/settings/jobs">任务</NavLink>
+          <NavLink to="/settings/logins">登录态</NavLink>
+          <NavLink to="/settings/config">配置</NavLink>
+        </nav>
+        <Link to="/" className="topbar-home">
+          写真
+        </Link>
+        <button type="button" className="ghost" onClick={onLogout}>
+          退出
+        </button>
+      </header>
+
+      <main>
+        <Outlet />
+      </main>
+    </div>
+  );
+}
+
 export function App() {
   const [authenticated, setAuthenticated] = useState(() => Boolean(getToken()));
 
@@ -66,44 +100,27 @@ export function App() {
     return <LoginScreen onAuthenticated={() => setAuthenticated(true)} />;
   }
 
-  return (
-    <div className="app">
-      <header className="topbar">
-        <span className="brand">
-          <Logo />
-          fav
-        </span>
-        <nav>
-          <NavLink to="/" end>
-            概览
-          </NavLink>
-          <NavLink to="/records">记录</NavLink>
-          <NavLink to="/jobs">任务</NavLink>
-          <NavLink to="/logins">登录态</NavLink>
-          <NavLink to="/settings">配置</NavLink>
-        </nav>
-        <button
-          type="button"
-          className="ghost"
-          onClick={() => {
-            clearToken();
-            setAuthenticated(false);
-          }}
-        >
-          退出
-        </button>
-      </header>
+  const logout = () => {
+    clearToken();
+    setAuthenticated(false);
+  };
 
-      <main>
-        <Routes>
-          <Route path="/" element={<OverviewPage />} />
-          <Route path="/records" element={<RecordsPage />} />
-          <Route path="/jobs" element={<JobsPage />} />
-          <Route path="/logins" element={<LoginsPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-      </main>
-    </div>
+  return (
+    <Routes>
+      <Route path="/" element={<GalleryPage />} />
+      <Route path="/s/:id" element={<PhotoSetPage />} />
+      <Route path="/settings" element={<SettingsLayout onLogout={logout} />}>
+        <Route index element={<OverviewPage />} />
+        <Route path="records" element={<RecordsPage />} />
+        <Route path="jobs" element={<JobsPage />} />
+        <Route path="logins" element={<LoginsPage />} />
+        <Route path="config" element={<SettingsPage />} />
+      </Route>
+      {/* The pages' addresses before the photo gallery took the home page. */}
+      <Route path="/records" element={<Navigate to="/settings/records" replace />} />
+      <Route path="/jobs" element={<Navigate to="/settings/jobs" replace />} />
+      <Route path="/logins" element={<Navigate to="/settings/logins" replace />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
   );
 }

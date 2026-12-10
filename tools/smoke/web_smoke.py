@@ -64,13 +64,48 @@ EXPECTED = {
 
 # Each page by its deep link, and text it shows only once its data arrived.
 PAGES = [
-    ('/', '已归档'),
-    ('/records', 'Smoke test video'),
-    ('/records?source=telegram', 'Smoke channel'),
-    ('/jobs', 'boom'),
-    ('/logins', 'smoke-account'),
-    ('/settings', 'Telegram'),
+    ('/', 'Smoke Model'),
+    ('/?q=smoke', '找到 1 套'),
+    ('/s/1', 'XiuRen No.0001 Smoke Model'),
+    ('/s/1?i=0', '1 / 2'),
+    ('/settings', '已归档'),
+    ('/settings/records', 'Smoke test video'),
+    ('/settings/records?source=telegram', 'Smoke channel'),
+    ('/settings/jobs', 'boom'),
+    ('/settings/logins', 'smoke-account'),
+    ('/settings/config', 'Telegram'),
 ]
+
+# One photo set under PHOTOSETS_ROOT (the derivative files are placeholders: the page only
+# has to ask for them).
+PHOTOSET = {
+    'schema': 'photoset/1',
+    'title': 'XiuRen No.0001 Smoke Model',
+    'brand': {'slug': 'xiuren', 'name': '秀人网 XiuRen'},
+    'issue': 1,
+    'models': ['Smoke Model'],
+    'cover': '0001.jpg',
+    'count': {'images': 2, 'videos': 0},
+    'bytes': 2000,
+    'images': [
+        {'f': '0001.jpg', 'bytes': 1000, 'w': 1200, 'h': 1800, 'thumbhash': 'ZwgODQL0eYaqqUVpd5eYZ28k9UJD'},
+        {'f': '0002.jpg', 'bytes': 1000, 'w': 1800, 'h': 1200},
+    ],
+    'videos': [],
+    'errors': [],
+    'created_at': '2026-12-10T06:00:00Z',
+}
+
+
+def _photoset_root(workdir: Path) -> Path:
+    root = workdir / 'photosets'
+    set_dir = root / 'xiuren' / PHOTOSET['title']
+    for tier in ('t', 'p'):
+        (set_dir / tier).mkdir(parents=True)
+        for image in PHOTOSET['images']:
+            (set_dir / tier / f'{image["f"]}.avif').write_bytes(b'not really avif')
+    (set_dir / 'set.json').write_text(json.dumps(PHOTOSET, ensure_ascii=False))
+    return root
 
 SEED_SQL = """
 INSERT INTO bilibili (bvid, fav_id, title, upper, created_at) VALUES
@@ -144,6 +179,7 @@ def _fav_api(binary: Path, dist: Path, dsn: str) -> Iterator[str]:
             'API_TOKEN': TOKEN,
             'API_BIND': '127.0.0.1',
             'API_PORT': str(port),
+            'PHOTOSETS_ROOT': str(_photoset_root(Path(workdir))),
         }
         log_path = Path(workdir) / 'fav-api.out'
         with log_path.open('wb') as log:
@@ -226,7 +262,7 @@ def _check_pages(base: str, chromium: str | None) -> list[str]:
         page.goto(f'{base}/')
         page.fill('input[type=password]', TOKEN)
         page.click('button[type=submit]')
-        page.wait_for_selector('nav a[href="/records"]')
+        page.wait_for_selector('a[href="/settings"]')
 
         for path, text in PAGES:
             page.goto(f'{base}{path}')

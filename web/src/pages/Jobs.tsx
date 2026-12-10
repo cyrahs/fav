@@ -71,7 +71,7 @@ function JobRow({ job }: { job: Job }) {
             配置不完整，缺少：{job.missing_fields.join(', ')}
             <br />
             {/* The hash opens and reveals the matching section on the settings page. */}
-            <Link to={`/settings#${job.section}`}>前往配置</Link>
+            <Link to={`/settings/config#${job.section}`}>前往配置</Link>
           </div>
         )}
         {error && <div className="warn">{error}</div>}
