@@ -19,6 +19,16 @@ function useWindowSize() {
   return size;
 }
 
+interface FileState {
+  original: boolean;
+  originalLoaded: boolean;
+  zoom: boolean;
+  previewLoaded: boolean;
+  playOriginal: boolean;
+}
+
+const FRESH: FileState = { original: false, originalLoaded: false, zoom: false, previewLoaded: false, playOriginal: false };
+
 const preloaded = new Set<string>();
 function preload(url: string) {
   if (preloaded.has(url)) return;
@@ -47,21 +57,19 @@ export function Viewer({
 }) {
   const file = files[index];
   const size = useWindowSize();
-  const [original, setOriginal] = useState(false);
-  const [originalLoaded, setOriginalLoaded] = useState(false);
-  const [zoom, setZoom] = useState(false);
-  const [previewLoaded, setPreviewLoaded] = useState(false);
-  const [playOriginal, setPlayOriginal] = useState(false);
+  // What was asked of this one file. Kept with the file's key, so stepping to the next one
+  // starts from nothing in the same render: no original fetched unasked, no stale preview.
+  const key = `${rel}/${index}`;
+  const [perFile, setPerFile] = useState<FileState & { key: string }>({ key, ...FRESH });
+  const state = perFile.key === key ? perFile : { key, ...FRESH };
+  const update = (change: Partial<FileState>) =>
+    setPerFile((current) => ({ ...(current.key === key ? current : { key, ...FRESH }), ...change }));
+  const { original, originalLoaded, zoom, previewLoaded, playOriginal } = state;
+  const setOriginal = (value: boolean) => update({ original: value });
+  const setZoom = (value: boolean | ((zoomed: boolean) => boolean)) =>
+    update({ zoom: typeof value === 'function' ? value(zoom) : value });
   const [chrome, setChrome] = useState(true);
   const stageRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    setOriginal(false);
-    setOriginalLoaded(false);
-    setZoom(false);
-    setPreviewLoaded(false);
-    setPlayOriginal(false);
-  }, [index, rel]);
 
   // The neighbours' previews, so stepping through is instant.
   useEffect(() => {
@@ -162,6 +170,7 @@ export function Viewer({
           />
         ) : (
           <div
+            key={key}
             className="ps-frame"
             style={{ width: box.width, height: box.height }}
             onClick={(event) => {
@@ -175,7 +184,7 @@ export function Viewer({
               alt=""
               draggable={false}
               className={previewLoaded ? 'loaded' : undefined}
-              onLoad={() => setPreviewLoaded(true)}
+              onLoad={() => update({ previewLoaded: true })}
             />
             {original && (
               <img
@@ -183,7 +192,7 @@ export function Viewer({
                 alt=""
                 draggable={false}
                 className={originalLoaded ? 'loaded' : undefined}
-                onLoad={() => setOriginalLoaded(true)}
+                onLoad={() => update({ originalLoaded: true })}
               />
             )}
           </div>
@@ -202,7 +211,7 @@ export function Viewer({
         <span className="ps-spacer" />
         {file.video ? (
           !playOriginal && (
-            <button type="button" onClick={() => setPlayOriginal(true)}>
+            <button type="button" onClick={() => update({ playOriginal: true })}>
               播放原视频
             </button>
           )

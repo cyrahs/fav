@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Link, NavLink, Navigate, Outlet, Route, Routes } from 'react-router-dom';
+import { Link, NavLink, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom';
 import { TOKEN_TTL_DAYS, clearToken, getToken, onUnauthorized, setToken, verifyToken } from './api/client';
 import { Logo } from './components/Logo';
 import { JobsPage } from './pages/Jobs';
@@ -59,6 +59,18 @@ function LoginScreen({ onAuthenticated }: { onAuthenticated: () => void }) {
   );
 }
 
+/** An old address, keeping its query and anchor. */
+function MovedTo({ path }: { path: string }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={`${path}${search}${hash}`} replace />;
+}
+
+/** `/settings` is the overview; `/settings#<section>` was the settings page before. */
+function SettingsIndex() {
+  const { hash } = useLocation();
+  return hash ? <Navigate to={`/settings/config${hash}`} replace /> : <OverviewPage />;
+}
+
 function SettingsLayout({ onLogout }: { onLogout: () => void }) {
   return (
     <div className="app">
@@ -110,16 +122,16 @@ export function App() {
       <Route path="/" element={<GalleryPage />} />
       <Route path="/s/:id" element={<PhotoSetPage />} />
       <Route path="/settings" element={<SettingsLayout onLogout={logout} />}>
-        <Route index element={<OverviewPage />} />
+        <Route index element={<SettingsIndex />} />
         <Route path="records" element={<RecordsPage />} />
         <Route path="jobs" element={<JobsPage />} />
         <Route path="logins" element={<LoginsPage />} />
         <Route path="config" element={<SettingsPage />} />
       </Route>
       {/* The pages' addresses before the photo gallery took the home page. */}
-      <Route path="/records" element={<Navigate to="/settings/records" replace />} />
-      <Route path="/jobs" element={<Navigate to="/settings/jobs" replace />} />
-      <Route path="/logins" element={<Navigate to="/settings/logins" replace />} />
+      <Route path="/records" element={<MovedTo path="/settings/records" />} />
+      <Route path="/jobs" element={<MovedTo path="/settings/jobs" />} />
+      <Route path="/logins" element={<MovedTo path="/settings/logins" />} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   );

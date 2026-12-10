@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { api } from '../api/client';
 import { Logo } from '../components/Logo';
 import {
@@ -108,6 +108,7 @@ const SetCard = memo(function SetCard({
   return (
     <Link
       to={`/s/${item.id}`}
+      state={{ fromGallery: true }}
       className="ps-card"
       style={{ width }}
       onMouseEnter={() => {
@@ -169,6 +170,8 @@ function SkeletonCard({ width, imageHeight }: { width: number; imageHeight: numb
 }
 
 const SCROLL_KEY = 'fav.gallery.scroll';
+/** The gallery address a set's "← 写真" goes back to. */
+export const GALLERY_URL_KEY = 'fav.gallery.url';
 
 export function GalleryPage() {
   const [filters, setFilters] = useFilters();
@@ -181,7 +184,9 @@ export function GalleryPage() {
   const navigate = useNavigate();
 
   const [search, setSearch] = useState(filters.q);
-  useEffect(() => setSearch(filters.q), [filters.q]);
+  // Follow the URL (back, a model link) without undoing what is being typed: "moon " is
+  // still "moon" to the list.
+  useEffect(() => setSearch((typed) => (typed.trim() === filters.q ? typed : filters.q)), [filters.q]);
   useEffect(() => {
     if (search.trim() === filters.q) return undefined;
     const timer = window.setTimeout(() => setFilters({ q: search.trim() }), 300);
@@ -213,7 +218,8 @@ export function GalleryPage() {
     if (rows > 0) ensure(firstRow * columns, (lastRow + 4) * columns);
   }, [ensure, firstRow, lastRow, columns, rows]);
 
-  // Back from a set: the same place in the same list.
+  // Back from a set: the same place in the same list. The position is saved as it changes
+  // (an unmount is too late: the next page has scrolled the window by then).
   const restored = useRef(false);
   useLayoutEffect(() => {
     if (restored.current || list.total === null) return;
@@ -225,9 +231,14 @@ export function GalleryPage() {
     }
   }, [list.total, list.key]);
   useEffect(() => {
-    const save = () => sessionStorage.setItem(SCROLL_KEY, JSON.stringify({ key: list.key, top: window.scrollY }));
-    return () => save();
-  }, [list.key]);
+    if (restored.current) {
+      sessionStorage.setItem(SCROLL_KEY, JSON.stringify({ key: list.key, top: viewport.top }));
+    }
+  }, [list.key, viewport.top]);
+  const location = useLocation();
+  useEffect(() => {
+    sessionStorage.setItem(GALLERY_URL_KEY, location.pathname + location.search);
+  }, [location.pathname, location.search]);
 
   const cards: React.ReactNode[] = [];
   for (let row = firstRow; row <= lastRow; row += 1) {
@@ -239,9 +250,9 @@ export function GalleryPage() {
         transform: `translate(${column * (cardWidth + GAP)}px, ${row * rowHeight}px)`,
       };
       cards.push(
-        <div key={item ? `s${item.id}` : `i${index}`} className="ps-cell" style={style}>
+        <div key={index} className="ps-cell" style={style}>
           {item ? (
-            <SetCard item={item} width={cardWidth} imageHeight={imageHeight} showBrand={!filters.brand} />
+            <SetCard key={item.id} item={item} width={cardWidth} imageHeight={imageHeight} showBrand={!filters.brand} />
           ) : (
             <SkeletonCard width={cardWidth} imageHeight={imageHeight} />
           )}

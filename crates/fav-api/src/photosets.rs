@@ -66,6 +66,9 @@ pub struct Photosets {
 
 struct Inner {
     root: Option<PathBuf>,
+    /// Whether `root` was a directory when last looked at (at start and at every scan), so
+    /// requests do not stat it.
+    mounted: std::sync::atomic::AtomicBool,
     db: Db,
     /// Held for the length of a scan, so two never overlap.
     scan_lock: tokio::sync::Mutex<()>,
@@ -105,6 +108,7 @@ impl Photosets {
     pub fn new(root: Option<PathBuf>, db: Db) -> Self {
         Self {
             inner: Arc::new(Inner {
+                mounted: std::sync::atomic::AtomicBool::new(root.as_deref().is_some_and(Path::is_dir)),
                 root,
                 db,
                 scan_lock: tokio::sync::Mutex::new(()),
@@ -123,9 +127,12 @@ impl Photosets {
         Self::new(root, db)
     }
 
-    /// The root, when it is configured and is a directory.
+    /// The root, when it is configured and was a directory when last looked at.
     fn root(&self) -> Option<&Path> {
-        self.inner.root.as_deref().filter(|root| root.is_dir())
+        self.inner
+            .root
+            .as_deref()
+            .filter(|_| self.inner.mounted.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     /// Scan now and then every [`SCAN_INTERVAL`], for the life of the process. Does nothing
@@ -138,7 +145,7 @@ impl Photosets {
         tokio::spawn(async move {
             let mut announced = false;
             loop {
-                if root.is_dir() {
+                if tokio::fs::metadata(&root).await.is_ok_and(|metadata| metadata.is_dir()) {
                     if !announced {
                         log().info(format!("Indexing photo sets under {}", root.display()));
                         announced = true;
@@ -152,7 +159,8 @@ impl Photosets {
 
     /// Start a scan in the background unless one is running; whether it started.
     fn start_scan(&self) -> bool {
-        if self.root().is_none() || self.inner.scan_lock.try_lock().is_err() {
+        // A scan that starts between this check and the spawned one only makes this one wait.
+        if self.inner.root.is_none() || self.inner.scan_lock.try_lock().is_err() {
             return false;
         }
         let library = self.clone();
@@ -165,9 +173,14 @@ impl Photosets {
     /// Bring the table in step with the volume once.
     pub async fn scan(&self) -> ScanReport {
         let _guard = self.inner.scan_lock.lock().await;
-        let Some(root) = self.root().map(Path::to_path_buf) else {
+        let Some(root) = self.inner.root.clone() else {
             return ScanReport::default();
         };
+        let mounted = tokio::fs::metadata(&root).await.is_ok_and(|metadata| metadata.is_dir());
+        self.inner.mounted.store(mounted, std::sync::atomic::Ordering::Relaxed);
+        if !mounted {
+            return ScanReport::default();
+        }
         self.set_status(|status| status.running = true);
         let started = Instant::now();
         let report = match scan_once(&self.inner.db, root).await {
@@ -215,12 +228,14 @@ struct Found {
     size: i64,
 }
 
-/// What the walk saw: every set, and the brands whose directory could not be listed (their
-/// rows must not be dropped).
+/// What the walk saw: every set, and what it could not see for sure (brands whose listing
+/// failed, sets whose `set.json` could not be looked at), whose rows must not be dropped:
+/// a dropped row comes back with a new id, which breaks links to the set.
 #[derive(Debug, Default)]
 struct Walk {
     sets: Vec<Found>,
     unreadable_brands: HashSet<String>,
+    unreadable_sets: HashSet<String>,
 }
 
 fn visible(name: &str) -> bool {
@@ -247,19 +262,27 @@ fn walk(root: &Path) -> Result<Walk, String> {
             walk.unreadable_brands.insert(brand_name);
             continue;
         };
-        for set in sets.flatten() {
+        for set in sets {
+            let Ok(set) = set else {
+                // The listing broke off: what it did not reach is not known to be gone.
+                walk.unreadable_brands.insert(brand_name.clone());
+                break;
+            };
             let Ok(set_name) = set.file_name().into_string() else {
                 continue;
             };
             if !visible(&set_name) {
                 continue;
             }
-            let Ok(metadata) = std::fs::metadata(set.path().join("set.json")) else {
-                continue;
+            let metadata = match std::fs::metadata(set.path().join("set.json")) {
+                Ok(metadata) if metadata.is_file() => metadata,
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    walk.unreadable_sets.insert(format!("{brand_name}/{set_name}"));
+                    continue;
+                }
             };
-            if !metadata.is_file() {
-                continue;
-            }
             walk.sets.push(Found {
                 rel: format!("{brand_name}/{set_name}"),
                 brand: brand_name.clone(),
@@ -345,7 +368,7 @@ async fn scan_once(db: &Db, root: PathBuf) -> Result<ScanReport, String> {
     let present: HashSet<&str> = walk.sets.iter().map(|found| found.rel.as_str()).collect();
     let gone: Vec<String> = known
         .keys()
-        .filter(|rel| !present.contains(rel.as_str()))
+        .filter(|rel| !present.contains(rel.as_str()) && !walk.unreadable_sets.contains(rel.as_str()))
         .filter(|rel| !walk.unreadable_brands.contains(rel.split('/').next().unwrap_or_default()))
         .cloned()
         .collect();

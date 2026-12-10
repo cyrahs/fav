@@ -1,8 +1,9 @@
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { Viewer } from '../components/PhotoViewer';
 import { formatDateTime } from '../format';
+import { GALLERY_URL_KEY } from './Gallery';
 import {
   type PhotoFile,
   type PhotosetDetail,
@@ -116,6 +117,7 @@ export function PhotoSetPage() {
   const id = Number(params.id);
   const navigate = useNavigate();
   const [search, setSearch] = useSearchParams();
+  const location = useLocation();
   const library = useQuery({ queryKey: ['photoset-library'], queryFn: fetchLibrary, staleTime: 60_000 });
   useEffect(() => {
     if (library.data) setBases(library.data);
@@ -150,12 +152,12 @@ export function PhotoSetPage() {
   const open = (index: number) => {
     const next = new URLSearchParams(search);
     next.set('i', String(index));
-    setSearch(next);
+    setSearch(next, { state: location.state });
   };
   const showIndex = (index: number) => {
     const next = new URLSearchParams(search);
     next.set('i', String(index));
-    setSearch(next, { replace: true });
+    setSearch(next, { replace: true, state: location.state });
   };
   const close = () => {
     const state = window.history.state as { idx?: number } | null;
@@ -163,7 +165,7 @@ export function PhotoSetPage() {
     else {
       const next = new URLSearchParams(search);
       next.delete('i');
-      setSearch(next, { replace: true });
+      setSearch(next, { replace: true, state: location.state });
     }
   };
 
@@ -179,10 +181,12 @@ export function PhotoSetPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [set, viewerIndex, navigate]);
 
+  // Straight back when the gallery opened this set (its list and scroll are kept);
+  // otherwise (a link, [ and ]) to the gallery address last seen.
+  const fromGallery = (location.state as { fromGallery?: boolean } | null)?.fromGallery;
   const back = () => {
-    const state = window.history.state as { idx?: number } | null;
-    if (state?.idx) navigate(-1);
-    else navigate('/');
+    if (fromGallery) navigate(-1);
+    else navigate(sessionStorage.getItem(GALLERY_URL_KEY) || '/');
   };
 
   return (
