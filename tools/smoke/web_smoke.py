@@ -104,7 +104,10 @@ def _photoset_root(workdir: Path) -> Path:
         (set_dir / tier).mkdir(parents=True)
         for image in PHOTOSET['images']:
             (set_dir / tier / f'{image["f"]}.avif').write_bytes(b'not really avif')
-    (set_dir / 'set.json').write_text(json.dumps(PHOTOSET, ensure_ascii=False))
+    # photoset-derive hands the metadata over through the inbox; fav imports it at start.
+    (root / '_inbox').mkdir()
+    document = {**PHOTOSET, 'rel': f'xiuren/{PHOTOSET["title"]}'}
+    (root / '_inbox' / '0001.json').write_text(json.dumps(document, ensure_ascii=False))
     return root
 
 SEED_SQL = """

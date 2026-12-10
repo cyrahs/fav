@@ -1,27 +1,27 @@
 //! The 写真 photo-set library behind the front end's home page.
 //!
-//! Not part of Python's API (D199). nas-gitops `apps/photosets` (`photoset-derive`) turns
-//! each photo set on 115 (`/115/collection/photosets/<brand>/<set>/`) into browse-sized
-//! derivatives on their own volume, `<root>/<brand>/<set>/`: `t/<file>.avif` (640 px wide),
-//! `p/<file>.avif` (2048 px long edge), `v/<file>.mp4` (a short preview of a video) and
-//! `set.json` (schema `photoset/1`: title, brand, issue, date, models, and per file its
-//! size, dimensions and `ThumbHash` placeholder). fav mounts that volume read-only at
-//! [`DEFAULT_ROOT`] (`PHOTOSETS_ROOT` overrides it).
+//! Not part of Python's API (D199, D200). nas-gitops `apps/photosets` (`photoset-derive`)
+//! turns each photo set on 115 (`/115/collection/photosets/<brand>/<set>/`) into
+//! browse-sized derivatives on their own volume, `<root>/<brand>/<set>/`: `t/<file>.avif`
+//! (640 px wide), `p/<file>.avif` (2048 px long edge) and `v/<file>.mp4` (a short preview of
+//! a video). fav mounts that volume at [`DEFAULT_ROOT`] (`PHOTOSETS_ROOT` overrides it).
 //!
-//! - The scanner ([`Photosets::spawn_scanner`]) walks `<root>/<brand>/<set>/set.json` every
-//!   [`SCAN_INTERVAL`] and keeps the `photoset` table in step: a set whose `set.json` changed
-//!   (mtime or size) is read again, a set whose directory is gone is dropped. Only the
-//!   summary the gallery lists lives in the table; a set's files are read from its
-//!   `set.json` when it is opened.
+//! The metadata lives only in the `photoset` table. photoset-derive hands each set's
+//! document (schema `photoset/1`: rel, title, brand, issue, date, models, source, and per
+//! file its size, dimensions, SHA-1, dHash and `ThumbHash`) over as a file in
+//! `<root>/_inbox/`; the scanner ([`Photosets::spawn_scanner`], every [`SCAN_INTERVAL`])
+//! upserts it and deletes the file, so no JSON stays behind (a document it cannot read is
+//! renamed `*.failed`). The same scan drops the rows whose set directory is gone.
+//!
 //! - `GET /api/v2/photosets/library`, `GET /api/v2/photosets`, `GET /api/v2/photosets/{id}`
-//!   and `POST /api/v2/photosets/rescan` (API token) answer the front end.
+//!   and `POST /api/v2/photosets/rescan` (API token) answer the front end from the table.
 //! - The files themselves are not the API's job: in the cluster the `HTTPRoute` sends
 //!   [`FILES_PREFIX`] to an nginx next to the volume and [`ORIGINALS_PREFIX`] to one that
 //!   reads the originals from `CloudDrive`. When fav sees a [`FILES_PREFIX`] request anyway (a
 //!   development build, the page smoke test), it serves the derivative itself
 //!   ([`answer_file`]); originals it cannot reach.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -46,8 +46,10 @@ pub const ROOT_VARIABLE: &str = "PHOTOSETS_ROOT";
 pub const FILES_PREFIX: &str = "/photosets/d";
 /// URL prefix of the originals on 115: `<prefix>/<brand>/<set>/<file>`.
 pub const ORIGINALS_PREFIX: &str = "/photosets/o";
-/// How often the scanner walks the volume.
-pub const SCAN_INTERVAL: Duration = Duration::from_mins(2);
+/// Where photoset-derive leaves the sets' metadata documents for the scanner.
+pub const INBOX_DIR: &str = "_inbox";
+/// How often the scanner takes in the inbox and walks the volume.
+pub const SCAN_INTERVAL: Duration = Duration::from_mins(1);
 /// The largest page `GET /api/v2/photosets` returns.
 const MAX_LIMIT: i64 = 500;
 const DEFAULT_LIMIT: i64 = 120;
@@ -84,12 +86,13 @@ impl std::fmt::Debug for Photosets {
 /// What the last scan did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ScanReport {
-    /// Set directories with a `set.json`.
+    /// Indexed sets whose directory is on the volume.
     pub sets: usize,
-    pub added: usize,
-    pub updated: usize,
+    /// Metadata documents taken in from the inbox.
+    pub imported: usize,
+    /// Rows dropped because their directory is gone.
     pub removed: usize,
-    /// `set.json` files that could not be read or parsed (their rows are kept as they were).
+    /// Inbox documents that could not be read (renamed `*.failed`).
     pub failed: usize,
     /// Why the scan stopped early, if it did.
     pub error: Option<String>,
@@ -192,10 +195,10 @@ impl Photosets {
         };
         if let Some(error) = &report.error {
             log().warning(format!("Photo set scan stopped: {error}"));
-        } else if report.added + report.updated + report.removed + report.failed > 0 {
+        } else if report.imported + report.removed + report.failed > 0 {
             log().info(format!(
-                "Photo sets: {} indexed, {} added, {} updated, {} removed, {} unreadable",
-                report.sets, report.added, report.updated, report.removed, report.failed
+                "Photo sets: {} indexed, {} imported, {} removed, {} unreadable",
+                report.sets, report.imported, report.removed, report.failed
             ));
         }
         self.set_status(|status| {
@@ -219,35 +222,44 @@ impl Photosets {
 
 // ---------- the scan ----------
 
-/// One `set.json` on the volume.
-#[derive(Debug, Clone)]
-struct Found {
-    rel: String,
-    brand: String,
-    mtime_ns: i64,
-    size: i64,
-}
-
-/// What the walk saw: every set, and what it could not see for sure (brands whose listing
-/// failed, sets whose `set.json` could not be looked at), whose rows must not be dropped:
-/// a dropped row comes back with a new id, which breaks links to the set.
-#[derive(Debug, Default)]
-struct Walk {
-    sets: Vec<Found>,
-    unreadable_brands: HashSet<String>,
-    unreadable_sets: HashSet<String>,
-}
-
 fn visible(name: &str) -> bool {
     !name.starts_with('.') && name != "lost+found"
 }
 
-fn mtime_ns(metadata: &std::fs::Metadata) -> i64 {
-    use std::os::unix::fs::MetadataExt as _;
-    metadata.mtime().saturating_mul(1_000_000_000).saturating_add(metadata.mtime_nsec())
+/// A set directory or brand name: not hidden, not [`INBOX_DIR`] or another `_` name.
+fn set_name(name: &str) -> bool {
+    visible(name) && !name.starts_with('_')
 }
 
-/// Walk `<root>/<brand>/<set>/set.json`. Only a failure to list the root itself is an error.
+/// The metadata files waiting in `<root>/_inbox`, oldest first (their names start with the
+/// time they were written).
+fn inbox(root: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root.join(INBOX_DIR)) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| visible(name) && Path::new(name).extension().is_some_and(|ext| ext == "json"))
+        })
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    files
+}
+
+/// What the walk saw: every set directory, and the brands it could not list for sure, whose
+/// rows must not be dropped: a dropped row comes back with a new id, which breaks links.
+#[derive(Debug, Default)]
+struct Walk {
+    sets: HashSet<String>,
+    unreadable_brands: HashSet<String>,
+}
+
+/// List `<root>/<brand>/<set>/`. Only a failure to list the root itself is an error.
 fn walk(root: &Path) -> Result<Walk, String> {
     let mut walk = Walk::default();
     let brands = std::fs::read_dir(root).map_err(|error| format!("cannot list {}: {error}", root.display()))?;
@@ -255,7 +267,7 @@ fn walk(root: &Path) -> Result<Walk, String> {
         let Ok(brand_name) = brand.file_name().into_string() else {
             continue;
         };
-        if !visible(&brand_name) || !brand.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if !set_name(&brand_name) || !brand.file_type().is_ok_and(|kind| kind.is_dir()) {
             continue;
         }
         let Ok(sets) = std::fs::read_dir(brand.path()) else {
@@ -268,95 +280,77 @@ fn walk(root: &Path) -> Result<Walk, String> {
                 walk.unreadable_brands.insert(brand_name.clone());
                 break;
             };
-            let Ok(set_name) = set.file_name().into_string() else {
-                continue;
-            };
-            if !visible(&set_name) {
-                continue;
+            if let Ok(name) = set.file_name().into_string()
+                && set_name(&name)
+            {
+                walk.sets.insert(format!("{brand_name}/{name}"));
             }
-            let metadata = match std::fs::metadata(set.path().join("set.json")) {
-                Ok(metadata) if metadata.is_file() => metadata,
-                Ok(_) => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    walk.unreadable_sets.insert(format!("{brand_name}/{set_name}"));
-                    continue;
-                }
-            };
-            walk.sets.push(Found {
-                rel: format!("{brand_name}/{set_name}"),
-                brand: brand_name.clone(),
-                mtime_ns: mtime_ns(&metadata),
-                size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-            });
         }
     }
     Ok(walk)
 }
 
 async fn scan_once(db: &Db, root: PathBuf) -> Result<ScanReport, String> {
-    let walk_root = root.clone();
-    let walk = tokio::task::spawn_blocking(move || walk(&walk_root))
-        .await
-        .map_err(|error| error.to_string())??;
-    let known: HashMap<String, (i64, i64)> = sqlx::query("SELECT rel, file_mtime_ns, file_size FROM photoset;")
-        .fetch_all(db.pool())
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .filter_map(|row| {
-            Some((
-                row.try_get::<String, _>("rel").ok()?,
-                (row.try_get("file_mtime_ns").ok()?, row.try_get("file_size").ok()?),
-            ))
-        })
-        .collect();
+    let mut report = ScanReport::default();
 
-    let mut report = ScanReport {
-        sets: walk.sets.len(),
-        ..ScanReport::default()
-    };
-    let changed: Vec<Found> = walk
-        .sets
-        .iter()
-        .filter(|found| known.get(&found.rel) != Some(&(found.mtime_ns, found.size)))
-        .cloned()
-        .collect();
-    // Read the changed set.json files in batches, off the async threads.
-    for batch in changed.chunks(200) {
+    // 1. Take in what photoset-derive left in the inbox, oldest first, a batch at a time.
+    let inbox_root = root.clone();
+    let waiting = tokio::task::spawn_blocking(move || inbox(&inbox_root))
+        .await
+        .map_err(|error| error.to_string())?;
+    for batch in waiting.chunks(100) {
         let batch = batch.to_vec();
-        let batch_root = root.clone();
         let parsed = tokio::task::spawn_blocking(move || {
             batch
                 .into_iter()
-                .map(|found| {
-                    let summary = read_set(&batch_root.join(&found.rel)).map(|set| summarize(&found, &set));
-                    (found, summary)
+                .map(|path| {
+                    let record = std::fs::read(&path)
+                        .map_err(|error| error.to_string())
+                        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|error| error.to_string()))
+                        .and_then(|doc| Record::from_doc(&doc));
+                    (path, record)
                 })
                 .collect::<Vec<_>>()
         })
         .await
         .map_err(|error| error.to_string())?;
-        for (found, summary) in parsed {
-            match summary {
-                Ok(summary) => {
-                    upsert(db, &found, &summary).await.map_err(|error| error.to_string())?;
-                    if known.contains_key(&found.rel) {
-                        report.updated += 1;
-                    } else {
-                        report.added += 1;
+        for (path, record) in parsed {
+            let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+            match record {
+                Ok(record) => {
+                    // A database error leaves the file for the next scan.
+                    upsert(db, &record).await.map_err(|error| error.to_string())?;
+                    report.imported += 1;
+                    if let Err(error) = tokio::fs::remove_file(&path).await
+                        && error.kind() != std::io::ErrorKind::NotFound
+                    {
+                        log().warning(format!("Cannot remove imported {name}: {error}"));
                     }
                 }
                 Err(error) => {
-                    log().warning(format!("Cannot index photo set {}: {error}", found.rel));
+                    log().warning(format!("Cannot import photo set metadata {name}: {error}"));
                     report.failed += 1;
+                    let mut failed = path.clone().into_os_string();
+                    failed.push(".failed");
+                    if let Err(error) = tokio::fs::rename(&path, &failed).await {
+                        log().warning(format!("Cannot set {name} aside: {error}"));
+                    }
                 }
             }
         }
     }
 
-    // Drop the sets whose directory is gone, unless the walk could not see their brand, or
-    // it found nothing at all (an empty mount point is not a deleted library).
+    // 2. Drop the sets whose directory is gone, unless the walk could not see their brand, or
+    // it found none at all (an empty mount point is not a deleted library).
+    let walk_root = root.clone();
+    let walk = tokio::task::spawn_blocking(move || walk(&walk_root))
+        .await
+        .map_err(|error| error.to_string())??;
+    let known: Vec<String> = sqlx::query_scalar("SELECT rel FROM photoset;")
+        .fetch_all(db.pool())
+        .await
+        .map_err(|error| error.to_string())?;
+    report.sets = known.iter().filter(|rel| walk.sets.contains(rel.as_str())).count();
     if walk.sets.is_empty() && !known.is_empty() {
         report.error = Some(format!(
             "{} holds no photo sets; keeping the {} indexed",
@@ -365,12 +359,10 @@ async fn scan_once(db: &Db, root: PathBuf) -> Result<ScanReport, String> {
         ));
         return Ok(report);
     }
-    let present: HashSet<&str> = walk.sets.iter().map(|found| found.rel.as_str()).collect();
-    let gone: Vec<String> = known
-        .keys()
-        .filter(|rel| !present.contains(rel.as_str()) && !walk.unreadable_sets.contains(rel.as_str()))
+    let gone: Vec<&String> = known
+        .iter()
+        .filter(|rel| !walk.sets.contains(rel.as_str()))
         .filter(|rel| !walk.unreadable_brands.contains(rel.split('/').next().unwrap_or_default()))
-        .cloned()
         .collect();
     if !gone.is_empty() {
         let removed = sqlx::query("DELETE FROM photoset WHERE rel = ANY($1);")
@@ -383,42 +375,40 @@ async fn scan_once(db: &Db, root: PathBuf) -> Result<ScanReport, String> {
     Ok(report)
 }
 
-fn read_set(dir: &Path) -> Result<Value, String> {
-    let bytes = std::fs::read(dir.join("set.json")).map_err(|error| error.to_string())?;
-    let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-    if value.is_object() {
-        Ok(value)
-    } else {
-        Err("set.json is not an object".to_owned())
-    }
-}
-
-/// The gallery's summary of a set.
+/// A set as the table holds it, from one metadata document.
 #[derive(Debug, Clone, PartialEq)]
-struct Summary {
+struct Record {
+    rel: String,
+    brand: String,
     brand_name: String,
     title: String,
+    code: String,
     issue: Option<i32>,
     date: String,
     models: Vec<String>,
+    declared_count: Option<i32>,
     images: i32,
     videos: i32,
     bytes: i64,
     cover: Value,
     preview_video: String,
     search: String,
-    derived_at: Option<DateTime<Utc>>,
+    /// Every file, images then videos, as photoset-derive described it (videos marked).
+    files: Vec<Value>,
+    errors: Value,
+    source: Option<Value>,
+    path_115: String,
+    /// The spec and parameters the derivatives were made with, and when.
+    derive: Value,
+    derived_at: DateTime<Utc>,
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }
 
-fn count(value: Option<&Value>) -> i32 {
-    value
-        .and_then(Value::as_i64)
-        .and_then(|number| i32::try_from(number).ok())
-        .unwrap_or(0)
+fn small(value: Option<&Value>) -> Option<i32> {
+    value.and_then(Value::as_i64).and_then(|number| i32::try_from(number).ok())
 }
 
 fn files<'a>(set: &'a Value, key: &str) -> &'a [Value] {
@@ -426,113 +416,147 @@ fn files<'a>(set: &'a Value, key: &str) -> &'a [Value] {
 }
 
 /// A file entry as the front end needs it: name, size, dimensions, placeholder.
-fn file_entry(file: &Value, video: bool) -> Value {
+fn file_entry(file: &Value) -> Value {
     let mut entry = Map::new();
-    for key in ["f", "w", "h", "bytes", "thumbhash", "exif_dt", "dur", "animated"] {
-        if let Some(value) = file.get(key).filter(|value| !value.is_null()) {
+    for key in ["f", "w", "h", "bytes", "thumbhash", "exif_dt", "dur", "animated", "video"] {
+        if let Some(value) = file.get(key).filter(|value| !value.is_null() && **value != Value::Bool(false)) {
             entry.insert(key.to_owned(), value.clone());
         }
-    }
-    if video {
-        entry.insert("video".to_owned(), Value::Bool(true));
     }
     Value::Object(entry)
 }
 
-fn summarize(found: &Found, set: &Value) -> Summary {
-    let images = files(set, "images");
-    let videos = files(set, "videos");
-    let dir_name = found.rel.split_once('/').map_or(found.rel.as_str(), |(_, name)| name);
-    let title = text(set, "title").unwrap_or_else(|| dir_name.to_owned());
-    let brand_name = set
-        .get("brand")
-        .and_then(|brand| text(brand, "name"))
-        .unwrap_or_else(|| found.brand.clone());
-    let models: Vec<String> = set
-        .get("models")
-        .and_then(Value::as_array)
-        .map(|models| models.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-        .unwrap_or_default();
-    let named = |name: &str| {
-        images
+fn parse_time(value: Option<String>) -> Option<DateTime<Utc>> {
+    value
+        .and_then(|time| DateTime::parse_from_rfc3339(&time).ok())
+        .map(|time| time.with_timezone(&Utc))
+}
+
+impl Record {
+    /// Read a `photoset/1` document; `rel` must name `<brand>/<set>`.
+    fn from_doc(doc: &Value) -> Result<Self, String> {
+        if !doc.is_object() {
+            return Err("not a JSON object".to_owned());
+        }
+        let rel = text(doc, "rel").unwrap_or_default();
+        let (brand, dir_name) = rel
+            .split_once('/')
+            .filter(|(brand, name)| set_name(brand) && set_name(name) && !name.contains('/'))
+            .ok_or_else(|| format!("rel {rel:?} is not <brand>/<set>"))?;
+        let (brand, dir_name) = (brand.to_owned(), dir_name.to_owned());
+        let mut all: Vec<Value> = files(doc, "images").to_vec();
+        all.extend(files(doc, "videos").iter().map(|file| {
+            let mut file = file.clone();
+            if let Some(object) = file.as_object_mut() {
+                object.insert("video".to_owned(), Value::Bool(true));
+            }
+            file
+        }));
+        all.retain(|file| file.get("f").is_some_and(Value::is_string));
+        let is_video = |file: &Value| file.get("video") == Some(&Value::Bool(true));
+        let title = text(doc, "title").unwrap_or_else(|| dir_name.clone());
+        let brand_name = doc
+            .get("brand")
+            .and_then(|brand| text(brand, "name"))
+            .unwrap_or_else(|| brand.clone());
+        let models: Vec<String> = doc
+            .get("models")
+            .and_then(Value::as_array)
+            .map(|models| models.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let cover_name = text(doc, "cover");
+        let cover = cover_name
+            .as_deref()
+            .and_then(|name| all.iter().find(|file| file.get("f").and_then(Value::as_str) == Some(name)))
+            .or_else(|| all.iter().find(|file| !is_video(file)))
+            .or_else(|| all.first())
+            .map_or_else(|| json!({}), file_entry);
+        let preview_video = all
             .iter()
-            .map(|file| (file, false))
-            .chain(videos.iter().map(|file| (file, true)))
-            .find(|(file, _)| file.get("f").and_then(Value::as_str) == Some(name))
-    };
-    let cover = text(set, "cover")
-        .as_deref()
-        .and_then(named)
-        .or_else(|| images.first().map(|file| (file, false)))
-        .or_else(|| videos.first().map(|file| (file, true)))
-        .map_or_else(|| json!({}), |(file, video)| file_entry(file, video));
-    let preview_video = videos
-        .iter()
-        .find(|file| file.get("dur").and_then(Value::as_f64).is_some_and(|dur| dur > 0.0))
-        .and_then(|file| text(file, "f"))
-        .unwrap_or_default();
-    let counts = set.get("count");
-    let image_count = match counts.and_then(|counts| counts.get("images")) {
-        Some(value) => count(Some(value)),
-        None => i32::try_from(images.len()).unwrap_or(i32::MAX),
-    };
-    let video_count = match counts.and_then(|counts| counts.get("videos")) {
-        Some(value) => count(Some(value)),
-        None => i32::try_from(videos.len()).unwrap_or(i32::MAX),
-    };
-    let mut search = format!("{title} {} {brand_name} {}", models.join(" "), found.brand);
-    if let Some(id) = text(set, "id") {
-        search.push(' ');
-        search.push_str(&id);
-    }
-    Summary {
-        issue: set.get("issue").and_then(Value::as_i64).and_then(|issue| i32::try_from(issue).ok()),
-        date: text(set, "date").unwrap_or_default(),
-        images: image_count,
-        videos: video_count,
-        bytes: set.get("bytes").and_then(Value::as_i64).unwrap_or(0),
-        derived_at: text(set, "created_at")
-            .and_then(|created| DateTime::parse_from_rfc3339(&created).ok())
-            .map(|created| created.with_timezone(&Utc))
-            .or_else(|| Some(DateTime::<Utc>::from_timestamp_nanos(found.mtime_ns))),
-        search: search.to_lowercase(),
-        cover,
-        preview_video,
-        models,
-        brand_name,
-        title,
+            .filter(|file| is_video(file))
+            .find(|file| file.get("dur").and_then(Value::as_f64).is_some_and(|dur| dur > 0.0))
+            .and_then(|file| text(file, "f"))
+            .unwrap_or_default();
+        let videos = all.iter().filter(|file| is_video(file)).count();
+        let images = all.len() - videos;
+        let bytes = all.iter().filter_map(|file| file.get("bytes").and_then(Value::as_i64)).sum();
+        let code = text(doc, "id").unwrap_or_default();
+        let search = format!("{title} {} {brand_name} {brand} {code}", models.join(" ")).to_lowercase();
+        let derive = json!({
+            "schema": doc.get("schema"),
+            "spec": doc.get("spec"),
+            "params": doc.get("derived"),
+            "updated_at": doc.get("updated_at"),
+        });
+        Ok(Self {
+            issue: small(doc.get("issue")),
+            date: text(doc, "date").unwrap_or_default(),
+            declared_count: small(doc.get("declared_count")),
+            images: i32::try_from(images).unwrap_or(i32::MAX),
+            videos: i32::try_from(videos).unwrap_or(i32::MAX),
+            bytes,
+            errors: Value::from(files(doc, "errors").to_vec()),
+            source: doc.get("source").filter(|source| source.is_object()).cloned(),
+            path_115: text(doc, "path_115").unwrap_or_default(),
+            derived_at: parse_time(text(doc, "created_at"))
+                .or_else(|| parse_time(text(doc, "updated_at")))
+                .unwrap_or_else(Utc::now),
+            files: all,
+            cover,
+            preview_video,
+            search,
+            code,
+            derive,
+            models,
+            brand_name,
+            title,
+            brand,
+            rel,
+        })
     }
 }
 
-async fn upsert(db: &Db, found: &Found, summary: &Summary) -> Result<(), sqlx::Error> {
+/// Insert or replace a set. A set derived again keeps its first `derived_at` (the gallery's
+/// "new" order), and its source unless the new document names one.
+async fn upsert(db: &Db, record: &Record) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO photoset (rel, brand, brand_name, title, issue, set_date, models, image_count, video_count, bytes,
-                               cover, preview_video, search, derived_at, file_mtime_ns, file_size, indexed_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11::jsonb, $12, $13, $14, $15, $16, CURRENT_TIMESTAMP)
+        "INSERT INTO photoset (rel, brand, brand_name, title, code, issue, set_date, models, declared_count,
+                               image_count, video_count, bytes, cover, preview_video, search, files, errors,
+                               source, path_115, derive, derived_at, indexed_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13::jsonb, $14, $15, $16::jsonb,
+                 $17::jsonb, $18::jsonb, $19, $20::jsonb, $21, CURRENT_TIMESTAMP)
          ON CONFLICT (rel) DO UPDATE SET
              brand = EXCLUDED.brand, brand_name = EXCLUDED.brand_name, title = EXCLUDED.title,
-             issue = EXCLUDED.issue, set_date = EXCLUDED.set_date, models = EXCLUDED.models,
+             code = EXCLUDED.code, issue = EXCLUDED.issue, set_date = EXCLUDED.set_date,
+             models = EXCLUDED.models, declared_count = EXCLUDED.declared_count,
              image_count = EXCLUDED.image_count, video_count = EXCLUDED.video_count, bytes = EXCLUDED.bytes,
              cover = EXCLUDED.cover, preview_video = EXCLUDED.preview_video, search = EXCLUDED.search,
-             derived_at = EXCLUDED.derived_at, file_mtime_ns = EXCLUDED.file_mtime_ns,
-             file_size = EXCLUDED.file_size, indexed_at = CURRENT_TIMESTAMP;",
+             files = EXCLUDED.files, errors = EXCLUDED.errors,
+             source = COALESCE(EXCLUDED.source, photoset.source), path_115 = EXCLUDED.path_115,
+             derive = EXCLUDED.derive, derived_at = COALESCE(photoset.derived_at, EXCLUDED.derived_at),
+             indexed_at = CURRENT_TIMESTAMP;",
     )
-    .bind(&found.rel)
-    .bind(&found.brand)
-    .bind(&summary.brand_name)
-    .bind(&summary.title)
-    .bind(summary.issue)
-    .bind(&summary.date)
-    .bind(Value::from(summary.models.clone()).to_string())
-    .bind(summary.images)
-    .bind(summary.videos)
-    .bind(summary.bytes)
-    .bind(summary.cover.to_string())
-    .bind(&summary.preview_video)
-    .bind(&summary.search)
-    .bind(summary.derived_at)
-    .bind(found.mtime_ns)
-    .bind(found.size)
+    .bind(&record.rel)
+    .bind(&record.brand)
+    .bind(&record.brand_name)
+    .bind(&record.title)
+    .bind(&record.code)
+    .bind(record.issue)
+    .bind(&record.date)
+    .bind(Value::from(record.models.clone()).to_string())
+    .bind(record.declared_count)
+    .bind(record.images)
+    .bind(record.videos)
+    .bind(record.bytes)
+    .bind(record.cover.to_string())
+    .bind(&record.preview_video)
+    .bind(&record.search)
+    .bind(Value::from(record.files.clone()).to_string())
+    .bind(record.errors.to_string())
+    .bind(record.source.as_ref().map(Value::to_string))
+    .bind(&record.path_115)
+    .bind(record.derive.to_string())
+    .bind(record.derived_at)
     .execute(db.pool())
     .await
     .map(|_| ())
@@ -631,8 +655,7 @@ pub(crate) async fn library(state: &ApiState) -> Result<Response, ApiError> {
                 "millis": u64::try_from(status.millis).unwrap_or(u64::MAX),
                 "last": status.last.map(|report| json!({
                     "sets": report.sets,
-                    "added": report.added,
-                    "updated": report.updated,
+                    "imported": report.imported,
                     "removed": report.removed,
                     "failed": report.failed,
                     "error": report.error,
@@ -712,28 +735,20 @@ pub(crate) async fn detail(state: &ApiState, id: Option<&str>) -> Result<Respons
     let Some(id) = id.and_then(|id| id.parse::<i64>().ok()) else {
         return Err(ApiError::new(404, "photoset_not_found", "No such photo set."));
     };
-    let row = sqlx::query(AssertSqlSafe(format!("SELECT {ITEM_COLUMNS} FROM photoset WHERE id = $1;")))
-        .bind(id)
-        .fetch_optional(state.db.pool())
-        .await
-        .map_err(|error| database_error(&error))?
-        .ok_or_else(|| ApiError::new(404, "photoset_not_found", "No such photo set."))?;
+    let row = sqlx::query(AssertSqlSafe(format!(
+        "SELECT {ITEM_COLUMNS}, files::text AS files, errors::text AS errors, source::text AS source, path_115,
+                declared_count, code
+         FROM photoset WHERE id = $1;"
+    )))
+    .bind(id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|error| database_error(&error))?
+    .ok_or_else(|| ApiError::new(404, "photoset_not_found", "No such photo set."))?;
     let mut item = list_item(&row).map_err(|error| database_error(&error))?;
-    let rel = item["rel"].as_str().unwrap_or_default().to_owned();
     let brand = item["brand"].as_str().unwrap_or_default().to_owned();
     let issue = item["issue"].as_i64();
     let title = item["title"].as_str().unwrap_or_default().to_owned();
-
-    let root = state
-        .photosets
-        .root()
-        .map(Path::to_path_buf)
-        .ok_or_else(|| ApiError::new(404, "photoset_not_found", "The photo set library is not mounted."))?;
-    let dir = root.join(&rel);
-    let set = tokio::task::spawn_blocking(move || read_set(&dir))
-        .await
-        .map_err(|error| crate::handlers::unhandled(&error))?
-        .map_err(|error| ApiError::new(404, "photoset_not_found", format!("The set's set.json cannot be read: {error}")))?;
 
     let neighbour = |direction: &str| {
         let (compare, order) = if direction == "prev" { ("<", "DESC") } else { (">", "ASC") };
@@ -755,21 +770,38 @@ pub(crate) async fn detail(state: &ApiState, id: Option<&str>) -> Result<Respons
         neighbours.insert(direction.to_owned(), found.map_or(Value::Null, Value::from));
     }
 
+    let parse = |column: &str| -> Result<Value, ApiError> {
+        let raw: Option<String> = row.try_get(column).map_err(|error| database_error(&error))?;
+        Ok(raw.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or(Value::Null))
+    };
+    let files = parse("files")?;
+    let errors = parse("errors")?;
+    let source = parse("source")?;
+    let path_115: String = row.try_get("path_115").map_err(|error| database_error(&error))?;
+    let declared: Option<i32> = row.try_get("declared_count").map_err(|error| database_error(&error))?;
+    let code: String = row.try_get("code").map_err(|error| database_error(&error))?;
+
     let object = item.as_object_mut().expect("a list item is an object");
     object.insert(
         "files".to_owned(),
         Value::from(
-            files(&set, "images")
-                .iter()
-                .map(|file| file_entry(file, false))
-                .chain(files(&set, "videos").iter().map(|file| file_entry(file, true)))
-                .collect::<Vec<_>>(),
+            files
+                .as_array()
+                .map_or_else(Vec::new, |files| files.iter().map(file_entry).collect()),
         ),
     );
-    for key in ["source", "path_115", "declared_count"] {
-        object.insert(key.to_owned(), set.get(key).cloned().unwrap_or(Value::Null));
-    }
-    object.insert("errors".to_owned(), Value::from(files(&set, "errors").len()));
+    object.insert("source".to_owned(), source);
+    object.insert(
+        "path_115".to_owned(),
+        if path_115.is_empty() {
+            Value::Null
+        } else {
+            Value::String(path_115)
+        },
+    );
+    object.insert("declared_count".to_owned(), declared.map_or(Value::Null, Value::from));
+    object.insert("code".to_owned(), if code.is_empty() { Value::Null } else { Value::String(code) });
+    object.insert("errors".to_owned(), Value::from(errors.as_array().map_or(0, Vec::len)));
     object.insert("neighbours".to_owned(), Value::Object(neighbours));
     Ok(json_response(StatusCode::OK, &item))
 }
@@ -793,6 +825,8 @@ pub(crate) async fn answer_file(state: &ApiState, request: &Request) -> Option<R
     }
     let parts: Vec<&str> = rest.split('/').skip(1).collect();
     let valid = parts.len() >= 4
+        && set_name(parts[0])
+        && set_name(parts[1])
         && DERIVED_DIRS.contains(&parts[2])
         && parts
             .iter()

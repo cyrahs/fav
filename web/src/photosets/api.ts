@@ -65,7 +65,7 @@ export interface PhotosetLibrary {
     running: boolean;
     finished_at: string | null;
     millis: number;
-    last: { sets: number; added: number; updated: number; removed: number; failed: number; error: string | null } | null;
+    last: { sets: number; imported: number; removed: number; failed: number; error: string | null } | null;
   };
 }
 

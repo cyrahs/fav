@@ -703,9 +703,11 @@ CREATE TABLE IF NOT EXISTS huangguo_images (
 );
 
 -- The 写真 photo-set library (`fav-api/src/photosets.rs`): one row per set directory under
--- the derived-files root that holds a `set.json` (written by nas-gitops `apps/photosets`),
--- with the summary the gallery lists. The API's scanner keeps it in step with the files by
--- the `set.json` mtime and size; `id` stays the same while the set's directory exists.
+-- the derived-files root (written by nas-gitops `apps/photosets`), with everything known about
+-- the set: the summary the gallery lists and every file (`files`). photoset-derive hands each
+-- set's metadata over through `<root>/_inbox/`, which the API's scanner imports and empties;
+-- `id` stays the same while the set's directory exists. `file_mtime_ns` and `file_size` date
+-- from when the scanner read a `set.json` beside the files (D199) and are no longer written.
 CREATE TABLE IF NOT EXISTS photoset (
     id BIGSERIAL PRIMARY KEY,
     rel TEXT NOT NULL UNIQUE,
@@ -724,7 +726,14 @@ CREATE TABLE IF NOT EXISTS photoset (
     derived_at TIMESTAMPTZ,
     file_mtime_ns BIGINT NOT NULL DEFAULT 0,
     file_size BIGINT NOT NULL DEFAULT 0,
-    indexed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    indexed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    code TEXT NOT NULL DEFAULT '',
+    declared_count INTEGER,
+    files JSONB NOT NULL DEFAULT '[]',
+    errors JSONB NOT NULL DEFAULT '[]',
+    source JSONB,
+    path_115 TEXT NOT NULL DEFAULT '',
+    derive JSONB NOT NULL DEFAULT '{}'
 );
 
 -- ============================================================================
@@ -778,6 +787,13 @@ ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS score DOUBLE PRECISION;
 ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS premiered TEXT NOT NULL DEFAULT '';
 ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS finished BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS details_saved BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS code TEXT NOT NULL DEFAULT '';
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS declared_count INTEGER;
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS errors JSONB NOT NULL DEFAULT '[]';
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS source JSONB;
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS path_115 TEXT NOT NULL DEFAULT '';
+ALTER TABLE photoset ADD COLUMN IF NOT EXISTS derive JSONB NOT NULL DEFAULT '{}';
 
 -- src/web/bilibili.py: a database from before `bvid` was the primary key also needs the
 -- unique constraint its ON CONFLICT relies on. That check runs after this script, in its
