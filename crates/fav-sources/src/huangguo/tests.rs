@@ -83,6 +83,9 @@ struct Site {
     rankings: Mutex<HashMap<String, Vec<Json>>>,
     series: Mutex<HashMap<i64, Json>>,
     refuse_playback: bool,
+    /// The CDN answers every cover with no bytes, as it does for a series whose cover is not
+    /// generated yet.
+    empty_covers: std::sync::atomic::AtomicBool,
 }
 
 fn answer(site: &Site, seen: &Seen) -> Reply {
@@ -109,6 +112,9 @@ fn answer(site: &Site, seen: &Seen) -> Reply {
         return Reply::bytes(200, PROTOCOL_JS);
     }
     if path.starts_with("/upload/") {
+        if site.empty_covers.load(std::sync::atomic::Ordering::Relaxed) {
+            return Reply::bytes(200, Vec::new());
+        }
         return Reply::bytes(200, encrypt(JPEG));
     }
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -871,6 +877,82 @@ async fn series_saved_before_posters_were_kept_get_them_later() {
             .any(|seen| seen.path().starts_with("/api/videos/10")),
         "no series is read again"
     );
+}
+
+async fn poster_misses(harness: &Harness, id: i64) -> i32 {
+    sqlx::query_scalar("SELECT poster_misses FROM huangguo_series WHERE video_id = $1")
+        .bind(id)
+        .fetch_one(harness.db.db().pool())
+        .await
+        .expect("poster misses")
+}
+
+fn reads_series(harness: &Harness, from: usize, id: i64) -> bool {
+    harness.web.seen()[from..]
+        .iter()
+        .any(|seen| seen.path() == format!("/api/videos/{id}"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cover_the_site_has_not_made_yet_is_tried_again_next_run() {
+    let site = two_series_site();
+    site.empty_covers.store(true, std::sync::atomic::Ordering::Relaxed);
+    let harness = Harness::start(site).await;
+    let runner = Arc::new(FakeRunner::default());
+    harness.run(harness.config(), &runner).update().await.expect("first run");
+    assert!(harness.images().await.iter().all(|(_, ep, _, _)| *ep != 0), "no poster");
+    assert!(!harness.details(101).await.4, "still owes its poster");
+    assert_eq!(poster_misses(&harness, 101).await, 1);
+    let downloads = runner.calls().len();
+
+    // The site still has no cover: the series is read again and the miss counted.
+    let seen = harness.web.seen().len();
+    harness.run(harness.config(), &runner).update().await.expect("second run");
+    assert!(reads_series(&harness, seen, 101));
+    assert_eq!(poster_misses(&harness, 101).await, 2);
+
+    // The cover shows up: the poster is saved and the series is left alone after that.
+    harness.site.empty_covers.store(false, std::sync::atomic::Ordering::Relaxed);
+    harness.run(harness.config(), &runner).update().await.expect("third run");
+    assert!(harness.images().await.iter().any(|(id, ep, _, _)| (*id, *ep) == (101, 0)));
+    assert!(harness.details(101).await.4);
+    assert_eq!(poster_misses(&harness, 101).await, 0);
+    let seen = harness.web.seen().len();
+    harness.run(harness.config(), &runner).update().await.expect("fourth run");
+    assert!(!reads_series(&harness, seen, 101), "unchanged again");
+    assert_eq!(runner.calls().len(), downloads, "nothing is downloaded again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_poster_missing_for_twelve_runs_waits_for_the_next_episode() {
+    let site = two_series_site();
+    site.empty_covers.store(true, std::sync::atomic::Ordering::Relaxed);
+    let harness = Harness::start(site).await;
+    let runner = Arc::new(FakeRunner::default());
+    harness.run(harness.config(), &runner).update().await.expect("first run");
+    sqlx::query("UPDATE huangguo_series SET poster_misses = 11")
+        .execute(harness.db.db().pool())
+        .await
+        .expect("eleven misses");
+
+    // The twelfth miss: given up on, so the next run leaves the series alone.
+    harness.run(harness.config(), &runner).update().await.expect("twelfth miss");
+    assert!(harness.details(101).await.4, "no longer owed");
+    assert_eq!(poster_misses(&harness, 101).await, POSTER_TRIES as i32);
+    let seen = harness.web.seen().len();
+    harness.run(harness.config(), &runner).update().await.expect("quiet run");
+    assert!(!reads_series(&harness, seen, 101));
+
+    // A new episode brings it back, and with the cover there by then, its poster.
+    harness.site.empty_covers.store(false, std::sync::atomic::Ordering::Relaxed);
+    {
+        let mut listing = harness.site.listing.lock().expect("listing");
+        listing[0] = listed(101, "巨乳妈妈", &["都市"], 3);
+        let mut series = harness.site.series.lock().expect("series");
+        series.insert(101, series_json(101, "巨乳妈妈", &["都市", "乱伦"], &[(1, 1), (2, 1), (3, 1)]));
+    }
+    harness.run(harness.config(), &runner).update().await.expect("new episode");
+    assert!(harness.images().await.iter().any(|(id, ep, _, _)| (*id, *ep) == (101, 0)));
 }
 
 // ---------- what the Emby plugin reads ----------

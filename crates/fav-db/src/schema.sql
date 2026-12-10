@@ -670,7 +670,8 @@ CREATE TABLE IF NOT EXISTS huangguo_series (
     score DOUBLE PRECISION,
     premiered TEXT NOT NULL DEFAULT '',
     finished BOOLEAN NOT NULL DEFAULT FALSE,
-    details_saved BOOLEAN NOT NULL DEFAULT FALSE
+    details_saved BOOLEAN NOT NULL DEFAULT FALSE,
+    poster_misses INTEGER NOT NULL DEFAULT 0
 );
 
 -- Every downloaded Huangguo episode, by series and episode number, with its size and
@@ -787,6 +788,7 @@ ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS score DOUBLE PRECISION;
 ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS premiered TEXT NOT NULL DEFAULT '';
 ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS finished BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS details_saved BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE huangguo_series ADD COLUMN IF NOT EXISTS poster_misses INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE photoset ADD COLUMN IF NOT EXISTS code TEXT NOT NULL DEFAULT '';
 ALTER TABLE photoset ADD COLUMN IF NOT EXISTS declared_count INTEGER;
 ALTER TABLE photoset ADD COLUMN IF NOT EXISTS files JSONB NOT NULL DEFAULT '[]';

@@ -511,7 +511,10 @@ Every run keeps them in the database:
 - the series' plot, score, premiere date and status in its `huangguo_series` row, refreshed each
   time the series is read;
 - its decrypted poster in `huangguo_images` (`ep_num` 0), saved once; a series saved before
-  posters were kept there (`details_saved` false) is read once more to save it;
+  posters were kept there (`details_saved` false) is read once more to save it. The site often
+  serves a new series' cover empty for a while: a series without its poster is read again each run
+  until it is there, at most 12 runs in a row (`poster_misses`); after that it waits until it is
+  read anyway, for a new episode;
 - one thumbnail per saved episode in `huangguo_images`: `ffmpeg` picks the most representative of
   the frames a tenth of the way in and scales it to at most 1280 pixels wide. It is taken from the
   download right after it is saved; an episode saved without one (before thumbnails were taken, or
