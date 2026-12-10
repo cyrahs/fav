@@ -28,7 +28,7 @@ function SectionEditor({ section }: { section: SettingsSection }) {
     setError('');
   }, [section.value]);
 
-  // "前往配置" on the jobs page links here as /settings#<section>; open and
+  // "前往配置" on the jobs page links here as /settings/config#<section>; open and
   // reveal the matching editor instead of leaving the user to hunt for it.
   const { hash } = useLocation();
   const detailsRef = useRef<HTMLDetailsElement>(null);

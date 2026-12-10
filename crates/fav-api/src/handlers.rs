@@ -25,7 +25,7 @@ use crate::error::ApiError;
 use crate::live2d_overrides::{self, Live2DSource};
 use crate::params::{self, BigInt, Body, Errors, IntBounds, Source, StrRules};
 use crate::router::{Endpoint, PathParams, Request, json_response};
-use crate::{ApiState, archive, azurlane, bd2, credentials, hanime1, json, masking, nikke, openapi, site_logins, web};
+use crate::{ApiState, archive, azurlane, bd2, credentials, hanime1, json, masking, nikke, openapi, photosets, site_logins, web};
 
 const AUTH_PREFIX: &str = "Bearer ";
 
@@ -145,6 +145,10 @@ pub(crate) async fn call(state: &ApiState, endpoint: Endpoint, params: &PathPara
         Endpoint::TestAzurLaneProxy => test_azurlane_proxy(state, &body).await,
         Endpoint::TestRedNoteProxy => test_rednote_proxy(state, &body).await,
         Endpoint::ListZhihuCollections => list_zhihu_collections(state).await,
+        Endpoint::GetPhotosetLibrary => photosets::library(state).await,
+        Endpoint::ListPhotosets => photosets::list(state, request).await,
+        Endpoint::GetPhotoset => photosets::detail(state, path("photoset_id")).await,
+        Endpoint::RescanPhotosets => Ok(photosets::rescan(state)),
         Endpoint::ListArchiveSources => list_archive_sources(state).await,
         Endpoint::ListArchiveItems => list_archive_items(state, request).await,
         Endpoint::ListHanime1Videos => hanime1::list_videos(state).await,

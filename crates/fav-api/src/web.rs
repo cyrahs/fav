@@ -21,7 +21,7 @@ pub(crate) const ROOT_ICONS: [&str; 3] = ["favicon.ico", "icon.svg", "apple-touc
 
 /// Paths the backend owns: the SPA fallback never answers for them, so a mistyped API
 /// route stays a JSON 404 instead of an HTML page.
-const NON_SPA_PREFIXES: [&str; 7] = ["api", "mcp", "static", "docs", "openapi.json", "healthz", "readyz"];
+const NON_SPA_PREFIXES: [&str; 8] = ["api", "mcp", "static", "photosets", "docs", "openapi.json", "healthz", "readyz"];
 
 /// Header bytes as Starlette decodes them (latin-1).
 pub(crate) fn latin1(bytes: &[u8]) -> String {
