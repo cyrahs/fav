@@ -67,6 +67,11 @@ const DOWNLOAD_ATTEMPTS: u32 = 3;
 /// Tries at an episode's thumbnail before it is given up on.
 const THUMBNAIL_ATTEMPTS: i64 = 3;
 const RETRY_BASE_DELAY: f64 = 5.0;
+/// The waits before each retry of a request whose connection was refused: two and a half
+/// minutes in all. The API goes through a single-pod proxy, and a refused connection
+/// usually means that pod is briefly out of its Service; it is back within about two
+/// minutes (D198).
+const CONNECT_RETRY_DELAYS: [f64; 4] = [15.0, 30.0, 45.0, 60.0];
 const DIR_NAME_BYTES: usize = 120;
 const BLOCK_SIZE: usize = 16;
 const HTTP_UNAUTHORIZED: u16 = 401;
@@ -704,6 +709,11 @@ pub(crate) struct Api {
     sleeper: Sleeper,
     interval: f64,
     started: AtomicBool,
+    /// Set once a request has waited out `CONNECT_RETRY_DELAYS` and still found the
+    /// connection refused: later requests of the run try once and give up at once, so
+    /// a proxy that is really down costs the run one wait, not one per request. The
+    /// next request that gets through clears it.
+    unreachable: AtomicBool,
 }
 
 impl Api {
@@ -714,6 +724,7 @@ impl Api {
             sleeper,
             interval,
             started: AtomicBool::new(false),
+            unreachable: AtomicBool::new(false),
         }
     }
 
@@ -742,24 +753,44 @@ impl Api {
         }
     }
 
-    /// The body of a request, tried up to three times (waits 5 s, 10 s).
+    /// The body of a request, tried up to three times (waits 5 s, 10 s), or, while its
+    /// connection is refused, up to five times (`CONNECT_RETRY_DELAYS`).
     async fn body(&self, path: &str, request: impl Fn() -> Request) -> Result<bytes::Bytes, JobError> {
-        let mut attempt = 1;
+        let mut attempt: u32 = 1;
         loop {
             self.pace().await;
-            match self.body_once(request()).await {
-                Ok(body) => return Ok(body),
-                Err(Failure::Retryable(error)) if attempt < REQUEST_ATTEMPTS => {
-                    let wait = RETRY_BASE_DELAY * f64::from(attempt);
-                    log().warning(format!(
-                        "Retrying Huangguo {path} ({attempt}/{REQUEST_ATTEMPTS}) in {wait:.0}s: {}",
-                        error.formatted()
-                    ));
-                    (self.sleeper)(wait).await;
-                    attempt += 1;
+            let error = match self.body_once(request()).await {
+                Ok(body) => {
+                    self.unreachable.store(false, Ordering::Relaxed);
+                    return Ok(body);
                 }
-                Err(Failure::Retryable(error) | Failure::Fatal(error)) => return Err(error),
-            }
+                Err(Failure::Fatal(error)) => return Err(error),
+                Err(Failure::Retryable(error)) => error,
+            };
+            let (wait, attempts) = if error.class_name() == "ConnectError" {
+                if self.unreachable.load(Ordering::Relaxed) {
+                    return Err(error);
+                }
+                let attempts = u32::try_from(CONNECT_RETRY_DELAYS.len()).unwrap_or(u32::MAX).saturating_add(1);
+                let Some(&wait) = usize::try_from(attempt - 1).ok().and_then(|index| CONNECT_RETRY_DELAYS.get(index)) else {
+                    self.unreachable.store(true, Ordering::Relaxed);
+                    log().warning(format!(
+                        "Huangguo stays unreachable after {attempts} tries; the rest of the run tries each request once"
+                    ));
+                    return Err(error);
+                };
+                (wait, attempts)
+            } else if attempt < REQUEST_ATTEMPTS {
+                (RETRY_BASE_DELAY * f64::from(attempt), REQUEST_ATTEMPTS)
+            } else {
+                return Err(error);
+            };
+            log().warning(format!(
+                "Retrying Huangguo {path} ({attempt}/{attempts}) in {wait:.0}s: {}",
+                error.formatted()
+            ));
+            (self.sleeper)(wait).await;
+            attempt += 1;
         }
     }
 

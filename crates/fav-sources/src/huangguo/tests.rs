@@ -1124,3 +1124,27 @@ async fn a_back_catalogue_series_stays_back_catalogue_until_a_ranking_names_it()
     harness.run(cfg, &runner).update().await.expect("third run");
     assert_eq!(harness.series_tier(104).await, "ranking");
 }
+
+/// A proxy address nothing listens on, so every connection to it is refused.
+fn refusing_proxy() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    format!("http://127.0.0.1:{port}")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_waits_out_a_proxy_restart_once_per_run() {
+    let http = HttpClient::new(&client_options(&refusing_proxy())).expect("client");
+    let sleeper = RecordingSleeper::new();
+    let api = Api::new(http, "https://huangguoai.example", sleeper.sleeper(), 0.0);
+
+    let error = api.categories().await.expect_err("refused");
+    assert_eq!(error.class_name(), "ConnectError");
+    assert_eq!(sleeper.delays(), vec![15.0, 30.0, 45.0, 60.0]);
+
+    // The run has seen the proxy stay down: the next request tries once and gives up.
+    let error = api.series(101).await.expect_err("still refused");
+    assert_eq!(error.class_name(), "ConnectError");
+    assert_eq!(sleeper.delays().len(), 4);
+}
