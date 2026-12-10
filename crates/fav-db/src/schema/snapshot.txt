@@ -433,6 +433,13 @@ column photoset.15 derived_at timestamp with time zone
 column photoset.16 file_mtime_ns bigint not null default 0
 column photoset.17 file_size bigint not null default 0
 column photoset.18 indexed_at timestamp with time zone not null default CURRENT_TIMESTAMP
+column photoset.19 code text not null default ''::text
+column photoset.20 declared_count integer
+column photoset.21 files jsonb not null default '[]'::jsonb
+column photoset.22 errors jsonb not null default '[]'::jsonb
+column photoset.23 source jsonb
+column photoset.24 path_115 text not null default ''::text
+column photoset.25 derive jsonb not null default '{}'::jsonb
 constraint photoset photoset_pkey PRIMARY KEY (id)
 constraint photoset photoset_rel_key UNIQUE (rel)
 index photoset photoset_brand_issue_idx CREATE INDEX photoset_brand_issue_idx ON public.photoset USING btree (brand, issue)

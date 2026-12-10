@@ -579,20 +579,23 @@ or on the first 401/403 from the API.
 ### Photo sets (写真)
 
 The home page browses the photo sets that nas-gitops `apps/photosets` (`photoset-derive`) prepares from
-`/115/collection/photosets/<brand>/<set>/` on 115: per set a `set.json` (schema `photoset/1`: title,
-brand, issue, date, models, and each file's size, dimensions and ThumbHash placeholder), `t/<file>.avif`
-(640 px wide), `p/<file>.avif` (2048 px long edge) and, for a video, `v/<file>.mp4` (a short preview).
-They live on their own volume, mounted read-only into fav at `PHOTOSETS_ROOT` (`/app/photosets`).
+`/115/collection/photosets/<brand>/<set>/` on 115: per set `t/<file>.avif` (640 px wide), `p/<file>.avif`
+(2048 px long edge) and, for a video, `v/<file>.mp4` (a short preview). They live on their own volume,
+mounted into fav at `PHOTOSETS_ROOT` (`/app/photosets`). The metadata lives only in the database.
 
-- The API indexes the volume into the `photoset` table: at start and every two minutes it walks
-  `<root>/<brand>/<set>/set.json`, reads again the ones whose mtime or size changed, and drops the sets
-  whose directory is gone (not when the whole root is empty, which is an unmounted volume, nor under a
-  brand directory it cannot list). 刷新索引 on the page, or `POST /api/v2/photosets/rescan`, scans now.
+- photoset-derive writes each set's metadata document (schema `photoset/1`: rel, title, brand, issue,
+  date, models, source, and each file's size, dimensions, SHA-1, dHash and ThumbHash placeholder) to
+  `<root>/_inbox/<time>-<hash>.json`. At start and every minute the API imports the inbox into the
+  `photoset` table (one row per set, every file in `files`) and deletes each file it imported; one it
+  cannot read is renamed `*.failed`. A set derived again keeps its first `derived_at` and its source.
+- The same scan drops the rows whose `<root>/<brand>/<set>/` directory is gone (not when the whole root
+  holds no set, which is an unmounted volume, nor under a brand directory it cannot list). 刷新索引 on
+  the page, or `POST /api/v2/photosets/rescan`, scans now.
 - `GET /api/v2/photosets/library` (brands, totals, file URL prefixes, scan state), `GET /api/v2/photosets`
   (`brand`, `q` — every word must appear in title, models, brand or id — `sort` = `new`, `old`, `issue`,
   `issue_asc`, `date`, `images` or `random` with a `seed`, `offset`, `limit` ≤ 500) and
   `GET /api/v2/photosets/{id}` (every file, and the previous and next set of the brand by issue). These
-  are served but not in the OpenAPI document (D199).
+  are served but not in the OpenAPI document (D199, D200).
 - Files are not fav's job: the page loads derivatives from `/photosets/d/<brand>/<set>/{t,p,v}/<file>`
   and originals, only when 原图, 下载 or 播放原视频 is clicked, from `/photosets/o/<brand>/<set>/<file>`. In
   the cluster the HTTPRoute sends `/photosets/` to an nginx beside the volume and CloudDrive
