@@ -172,7 +172,7 @@ fn schema_script_adds_columns_before_indexing_them() {
 #[test]
 fn every_statement_is_idempotent() {
     let statements = split_statements(SCHEMA_SQL);
-    assert_eq!(statements.len(), 50 + 54 + 15, "tables, added columns, indexes");
+    assert_eq!(statements.len(), 50 + 55 + 15, "tables, added columns, indexes");
     for statement in statements {
         let code: Vec<&str> = statement
             .lines()

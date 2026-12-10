@@ -500,6 +500,9 @@ pub fn image_content_type(bytes: &[u8]) -> &'static str {
     }
 }
 
+/// Runs in a row a series is read again for a poster the site does not serve (a new series'
+/// cover is often still empty) before it waits for its next new episode instead (D201).
+const POSTER_TRIES: i64 = 12;
 /// The `ep_num` the series poster is stored under in `huangguo_images` (episodes start at 1).
 pub const POSTER_EP: i64 = 0;
 
@@ -1248,20 +1251,58 @@ impl Run {
         Ok(Some(bytes))
     }
 
-    /// The series' details (saved with its row) and poster, for the media server's plugin;
-    /// once, until the poster is there.
+    /// The series' details (saved with its row) and poster, for the media server's plugin.
+    /// A poster the site does not serve yet is tried again at the next run, up to
+    /// `POSTER_TRIES` runs in a row; after that only when the series is read anyway (D201).
     async fn save_details(&self, series: &Series, stored: &Stored) -> Result<(), JobError> {
+        let Err(error) = self.saved_poster(series).await else {
+            if !stored.details_saved {
+                execute(
+                    &self.db,
+                    "UPDATE huangguo_series SET details_saved = TRUE, poster_misses = 0 WHERE video_id = $1",
+                    vec![Param::from(series.id)],
+                )
+                .await?;
+            }
+            return Ok(());
+        };
         if stored.details_saved {
+            log().info(format!(
+                "Huangguo still has no poster for {} ({}): {}",
+                series.id,
+                series.title,
+                error.formatted()
+            ));
             return Ok(());
         }
-        self.saved_poster(series).await?;
-        execute(
+        let rows = execute(
             &self.db,
-            "UPDATE huangguo_series SET details_saved = TRUE WHERE video_id = $1",
-            vec![Param::from(series.id)],
+            "UPDATE huangguo_series SET poster_misses = poster_misses + 1, details_saved = (poster_misses + 1 >= $2) \
+             WHERE video_id = $1 RETURNING poster_misses",
+            vec![Param::from(series.id), Param::from(POSTER_TRIES)],
         )
-        .await
-        .map(drop)
+        .await?;
+        let misses: i32 = rows
+            .first()
+            .ok_or_else(|| huangguo_error("counting a missing poster returned no row"))?
+            .try_get("poster_misses")
+            .map_err(db_error)?;
+        if i64::from(misses) >= POSTER_TRIES {
+            log().warning(format!(
+                "Huangguo gave up on the poster of {} ({}) after {POSTER_TRIES} runs: {}; it tries again when the series is next read",
+                series.id,
+                series.title,
+                error.formatted()
+            ));
+        } else {
+            log().info(format!(
+                "No Huangguo poster for {} ({}) yet ({misses}/{POSTER_TRIES}): {}; it tries again next run",
+                series.id,
+                series.title,
+                error.formatted()
+            ));
+        }
+        Ok(())
     }
 
     /// One episode: its stream, `yt-dlp` up to three times (waits 5 s, 10 s), the file moved
@@ -1487,7 +1528,7 @@ impl Run {
             .collect();
         if let Err(error) = self.save_details(&series, &stored).await {
             log().warning(format!(
-                "Could not save the Huangguo poster of {} ({}): {}",
+                "Could not save the Huangguo details of {} ({}): {}",
                 series.id,
                 series.title,
                 error.formatted()

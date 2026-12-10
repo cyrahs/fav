@@ -270,6 +270,7 @@ column huangguo_series.14 score double precision
 column huangguo_series.15 premiered text not null default ''::text
 column huangguo_series.16 finished boolean not null default false
 column huangguo_series.17 details_saved boolean not null default false
+column huangguo_series.18 poster_misses integer not null default 0
 constraint huangguo_series huangguo_series_pkey PRIMARY KEY (video_id)
 index huangguo_series huangguo_series_pkey CREATE UNIQUE INDEX huangguo_series_pkey ON public.huangguo_series USING btree (video_id)
 table jandan
