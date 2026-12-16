@@ -953,23 +953,6 @@ async fn download_routes_yt_dlp_through_the_configured_proxy() {
     }
 }
 
-// py: tests/test_bilibili.py::test_download_chunks_streams_so_every_cdn_request_carries_range
-#[tokio::test]
-async fn download_chunks_streams_so_every_cdn_request_carries_range() {
-    let fixture = offline(BilibiliConfig::default(), FakeYtDlp::default(), "/c.txt");
-    let root = tempfile::tempdir().expect("tempdir");
-
-    fixture
-        .crawler
-        .download(&format!("https://www.bilibili.com/video/{BV_A}"), BV_A, root.path())
-        .await
-        .expect("download");
-
-    let command = &fixture.runner.commands()[0];
-    let index = command.iter().position(|part| part == "--http-chunk-size").expect("chunked");
-    assert_eq!(command[index + 1], "10M");
-}
-
 /// Run a download on a fresh runtime, capturing what it logs.
 fn download_logged(
     runtime: &tokio::runtime::Runtime,

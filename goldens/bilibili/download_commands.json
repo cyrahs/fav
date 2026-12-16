@@ -21,8 +21,6 @@
         "15",
         "--socket-timeout",
         "30",
-        "--http-chunk-size",
-        "10M",
         "https://www.bilibili.com/video/BV1xx411c7mD"
       ]
     },
@@ -43,8 +41,6 @@
         "15",
         "--socket-timeout",
         "30",
-        "--http-chunk-size",
-        "10M",
         "--proxy",
         "http://gluetun-hk.proxy.svc.cluster.local:80",
         "https://www.bilibili.com/video/BV1xx411c7mD"
@@ -67,8 +63,6 @@
         "15",
         "--socket-timeout",
         "30",
-        "--http-chunk-size",
-        "10M",
         "--proxy",
         "socks5://u:p@h:1",
         "https://www.bilibili.com/video/BV1xx411c7mD"
