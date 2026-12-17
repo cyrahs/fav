@@ -398,6 +398,15 @@ CREATE TABLE IF NOT EXISTS azurlane_ship_details (
     fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+-- When l2d.su's catalog API lets this client ask again (epoch seconds): a run that starts
+-- inside a lockout waits it out instead of asking, which would only extend it.
+CREATE TABLE IF NOT EXISTS azurlane_api_lockout (
+    id SMALLINT PRIMARY KEY,
+    locked_until DOUBLE PRECISION NOT NULL,
+    retry_after DOUBLE PRECISION NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
 CREATE TABLE IF NOT EXISTS azurlane_model_assets (
     model_id TEXT NOT NULL REFERENCES azurlane_models(model_id) ON DELETE CASCADE,
     url TEXT NOT NULL REFERENCES azurlane_assets(url) ON DELETE CASCADE,

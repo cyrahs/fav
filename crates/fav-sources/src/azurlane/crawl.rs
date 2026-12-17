@@ -107,7 +107,7 @@ const API_LOCKOUT_BUDGET_SECONDS: f64 = 6.0 * 3600.0;
 const API_SKIN_LOCKOUTS: u32 = 2;
 /// The longest lockout the run sits out in one go. The API's `Retry-After` is honoured in
 /// full up to this: asking again before it lapses only makes the lockout longer.
-const API_LOCKOUT_MAX_SECONDS: f64 = 3600.0;
+const API_LOCKOUT_MAX_SECONDS: f64 = API_LOCKOUT_BUDGET_SECONDS;
 const CIRCUIT_LIMITED_FAILURES: u32 = 5;
 const CIRCUIT_PAUSE_SECONDS: f64 = 30.0;
 /// Characters whose manifests are built from one asset query: a few thousand rows.
@@ -923,6 +923,9 @@ impl AzurLaneCrawler {
                     .is_none_or(|(fingerprint, _, _)| *fingerprint != api_ship_fingerprint(ship))
             })
             .count();
+        if stale_total > 0 {
+            self.wait_out_recorded_lockout(stale_total).await?;
+        }
         for ship in &index.ships {
             let ship_id = api_ship_id(ship);
             let fingerprint = api_ship_fingerprint(ship);
@@ -991,6 +994,58 @@ impl AzurLaneCrawler {
         Ok(details)
     }
 
+    fn epoch_seconds(&self) -> f64 {
+        #[allow(clippy::cast_precision_loss)] // reason: milliseconds since 1970 fit an f64 exactly
+        let millis = (self.clock)().timestamp_millis() as f64;
+        millis / 1000.0
+    }
+
+    /// Keep when the catalog API lets this client ask again, so the next run does not ask
+    /// inside the lockout. A failure to store it is only logged.
+    async fn record_api_lockout(&self, lockout: f64, asked: f64) {
+        let stored = sqlx::query(
+            "INSERT INTO azurlane_api_lockout (id, locked_until, retry_after, updated_at) VALUES (1, $1, $2, NOW())
+            ON CONFLICT (id) DO UPDATE SET locked_until = excluded.locked_until, retry_after = excluded.retry_after,
+                updated_at = NOW();",
+        )
+        .bind(self.epoch_seconds() + lockout)
+        .bind(asked)
+        .execute(self.db.pool())
+        .await;
+        if let Err(error) = stored {
+            log().warning(format_args!("Could not store the catalog API lockout: {error}"));
+        }
+    }
+
+    /// Sit out a lockout an earlier run recorded before asking the catalog API anything; it
+    /// counts toward the run's lockout budget.
+    async fn wait_out_recorded_lockout(&self, stale_total: usize) -> Result<(), JobError> {
+        let locked_until: Option<f64> = sqlx::query_scalar("SELECT locked_until FROM azurlane_api_lockout WHERE id = 1;")
+            .fetch_optional(self.db.pool())
+            .await
+            .map_err(|error| db_job_error(&fav_db::DbError::Sqlx(error)))?;
+        let remaining = locked_until.map_or(0.0, |until| until - self.epoch_seconds());
+        if remaining <= 0.0 {
+            return Ok(());
+        }
+        if remaining > API_LOCKOUT_BUDGET_SECONDS {
+            return Err(JobError::new(
+                "CrawlRunError",
+                format!(
+                    "l2d.su has locked the catalog API out for {:.0} more min; 0 of {stale_total} changed ships are stored \
+                     and the next run carries on from there",
+                    remaining / 60.0
+                ),
+            ));
+        }
+        self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).1 += remaining;
+        log().warning(format_args!(
+            "l2d.su's catalog API lockout from an earlier run lasts {remaining:.0} s more; waiting it out"
+        ));
+        (self.sleeper)(remaining).await;
+        Ok(())
+    }
+
     /// The models archived for good from an older asset root (completed, l2d.su), by costume
     /// id and then model type: what [`frozen_model_ids`] keeps as it is.
     async fn archived_for_good(&self) -> Result<HashMap<i128, HashMap<String, String>>, JobError> {
@@ -1037,8 +1092,10 @@ impl AzurLaneCrawler {
             match origin.request("GET", &url, None).await {
                 Err(error) => last_error = error.message,
                 Ok(response) if response.status == 429 => {
-                    let lockout =
-                        api_lockout_seconds(&response.header("retry-after"), &response.text(), (self.clock)()) + API_LOCKOUT_MARGIN_SECONDS;
+                    let header = response.header("retry-after");
+                    let asked = api_lockout_seconds(&header, &response.text(), (self.clock)());
+                    let lockout = asked.min(API_LOCKOUT_MAX_SECONDS) + API_LOCKOUT_MARGIN_SECONDS;
+                    self.record_api_lockout(lockout, asked).await;
                     let (interval, waited) = {
                         let mut pacing = self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let base = self.pacing.origin_request_interval_seconds.max(1.0);
@@ -1050,7 +1107,8 @@ impl AzurLaneCrawler {
                         return Err(waited - lockout);
                     }
                     log().warning(format_args!(
-                        "l2d.su rate-limited the catalog API at skin {skin_id}; waiting {lockout:.0} s, then {interval:.0} s more between requests"
+                        "l2d.su rate-limited the catalog API at skin {skin_id} (Retry-After {header:?}, {asked:.0} s asked); \
+                         waiting {lockout:.0} s, then {interval:.0} s more between requests"
                     ));
                     (self.sleeper)(lockout).await;
                     lockouts += 1;
@@ -2739,9 +2797,8 @@ impl AzurLaneCrawler {
 }
 
 /// How long a 429 from the catalog API locks the client out: the longer of its
-/// `Retry-After` header and the body's `retryAfter`, uncapped up to
-/// [`API_LOCKOUT_MAX_SECONDS`] (the shared helper caps at five minutes, which cut lockouts
-/// short and so kept extending them).
+/// `Retry-After` header and the body's `retryAfter`, uncapped (the shared helper caps at
+/// five minutes, which cut lockouts short and so kept extending them).
 fn api_lockout_seconds(header: &str, body: &str, now: DateTime<Utc>) -> f64 {
     let header = header.trim();
     let from_header = header.parse::<f64>().ok().filter(|seconds| seconds.is_finite()).or_else(|| {
@@ -2757,9 +2814,8 @@ fn api_lockout_seconds(header: &str, body: &str, now: DateTime<Utc>) -> f64 {
     });
     match (from_header, from_body) {
         (None, None) => API_LOCKOUT_DEFAULT_SECONDS,
-        (header, body) => header.unwrap_or(0.0).max(body.unwrap_or(0.0)),
+        (header, body) => header.unwrap_or(0.0).max(body.unwrap_or(0.0)).max(0.0),
     }
-    .clamp(0.0, API_LOCKOUT_MAX_SECONDS)
 }
 
 /// The scheduled job: a fresh crawler per run, reading `web.azurlane` when it starts.

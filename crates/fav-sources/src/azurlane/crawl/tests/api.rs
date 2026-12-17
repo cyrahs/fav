@@ -312,7 +312,50 @@ fn a_lockout_is_the_longer_of_the_header_and_the_body_up_to_an_hour() {
     assert!((api_lockout_seconds("300", body, now) - 820.0).abs() < 1e-9);
     assert!((api_lockout_seconds("900", "{}", now) - 900.0).abs() < 1e-9);
     assert!((api_lockout_seconds("", "", now) - 300.0).abs() < 1e-9);
-    assert!((api_lockout_seconds("86400", "", now) - 3600.0).abs() < 1e-9);
+    assert!((api_lockout_seconds("86400", "", now) - 86400.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn a_lockout_is_recorded_and_the_next_run_waits_it_out_before_asking() {
+    let harness = Harness::new().await;
+    let limited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&limited);
+    let web = Web::start(move |_, request| {
+        if request == skin_url() && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
+            return rate_limited("7200");
+        }
+        catalog_reply(request)
+    })
+    .await;
+    // The first run sits out two lockouts, gives the skin up and records the second.
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect_err("the skin stayed locked");
+    let (until, asked): (f64, f64) = sqlx::query_as("SELECT locked_until, retry_after FROM azurlane_api_lockout WHERE id = 1")
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("lockout row");
+    assert!((asked - 7200.0).abs() < 1e-9);
+    #[allow(clippy::cast_precision_loss)]
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    assert!(until > now + 7000.0, "{until} vs {now}");
+    // The next run waits the rest of it out first, then asks once.
+    let sleeper = fav_net::retry::RecordingSleeper::new();
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .with_sleeper(sleeper.sleeper())
+        .update()
+        .await
+        .expect("second update");
+    assert!(
+        sleeper.delays().first().is_some_and(|delay| *delay > 7000.0),
+        "{:?}",
+        sleeper.delays()
+    );
+    assert_eq!(web.urls().iter().filter(|seen| **seen == skin_url()).count(), 3);
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
 }
 
 #[tokio::test]
