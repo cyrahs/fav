@@ -54,14 +54,14 @@ use super::l2d_sources::{
     API_DETAIL_FINGERPRINT_PREFIX, ArchivedModel, AzurLaneModelCatalog, AzurLaneModelResourceEnumeration, AzurLaneSourceSnapshots,
     DEFAULT_USER_AGENT, EnumerationInputs, Fetch, FetchedResponse, L2D_SU_ARCHIVED_ASSET_BASE_URLS, L2D_SU_ASSET_BASE_URL,
     L2D_SU_BROWSER_HOSTS, L2D_SU_ENGLISH_REGION, L2D_SU_PRIMARY_REGION, L2D_SU_REFERER, L2DSuApiIndex, L2DSuSourceSnapshot, L2DSuVoiceLine,
-    ModelEntry, ModelKind, NAGAMI_MAPPING_URL, PaintingIndex, SOURCE_SCHEMA_ERROR, api_ship_fingerprint, api_ship_id, api_ship_skin_ids,
-    apply_l2d_su_model_paths, apply_l2d_su_ship_classes, build_azurlane_l2d_health_report, build_azurlane_model_catalog,
-    build_l2d_su_api_snapshot, check_origin_proxy, entry_painting_index_url, enumerate_azurlane_model_resources, fetch_l2d_su_api_index,
-    fetch_nagami_snapshot, fetch_source_snapshots, is_current_hashed_asset_url, is_hashed_asset_url, is_value_error, l2d_su_api_skin_url,
-    l2d_su_asset_url_from_legacy, l2d_su_character_fingerprint, l2d_su_legacy_asset_urls, l2d_su_origin_client_options,
-    l2d_su_ship_detail_url, merge_l2d_su_api_ship_detail, model_entry_from_dict, model_probe_urls, parse_l2d_su_api_skin,
-    parse_l2d_su_ship_models, parse_l2d_su_ship_voices, parse_painting_index, pin_archived_entries, protected_response_text,
-    source_client_options, spine_parts_manifest_url, spine_resource_manifest,
+    ModelEntry, ModelKind, NAGAMI_MAPPING_URL, PaintingIndex, SOURCE_SCHEMA_ERROR, api_archived_skin_stub, api_ship_fingerprint,
+    api_ship_id, api_ship_skins, apply_l2d_su_model_paths, apply_l2d_su_ship_classes, build_azurlane_l2d_health_report,
+    build_azurlane_model_catalog, build_l2d_su_api_snapshot, check_origin_proxy, entry_painting_index_url,
+    enumerate_azurlane_model_resources, fetch_l2d_su_api_index, fetch_nagami_snapshot, fetch_source_snapshots, is_current_hashed_asset_url,
+    is_hashed_asset_url, is_value_error, l2d_su_api_skin_url, l2d_su_asset_url_from_legacy, l2d_su_character_fingerprint,
+    l2d_su_legacy_asset_urls, l2d_su_origin_client_options, l2d_su_ship_detail_url, merge_l2d_su_api_ship_detail, model_entry_from_dict,
+    model_probe_urls, parse_l2d_su_api_skin, parse_l2d_su_ship_models, parse_l2d_su_ship_voices, parse_painting_index,
+    pin_archived_entries, protected_response_text, source_client_options, spine_parts_manifest_url, spine_resource_manifest,
 };
 use super::protected;
 use crate::bd2::extract::{retry_after_delay_seconds, retry_delay_seconds};
@@ -871,11 +871,9 @@ impl AzurLaneCrawler {
         Ok(AzurLaneSourceSnapshots { l2d_su, nagami })
     }
 
-    /// Every ship's merged detail: the stored one while the ship's index entry is unchanged,
-    /// else one request per skin. A ship whose skins all came back is stored; one with a
-    /// failed skin keeps that skin from its stored detail, if any, and is asked for again
-    /// next run.
-    async fn sync_api_details(&self, origin: &Wire<'_>, index: &L2DSuApiIndex) -> Result<HashMap<i128, Dict>, JobError> {
+    /// The stored details by ship id: fingerprint, stored class name, and the payload of one
+    /// merged from the catalog API (empty for an older one).
+    async fn stored_api_details(&self) -> Result<HashMap<i128, (String, String, String)>, JobError> {
         use futures_util::TryStreamExt as _;
 
         let mut rows = sqlx::query(
@@ -897,10 +895,19 @@ impl AzurLaneCrawler {
                 ),
             );
         }
-        drop(rows);
+        Ok(stored)
+    }
+
+    /// Every ship's merged detail: the stored one while the ship's index entry is unchanged,
+    /// else one request per skin, except a skin archived for good. A ship whose skins all came back is stored; one with a
+    /// failed skin keeps that skin from its stored detail, if any, and is asked for again
+    /// next run.
+    async fn sync_api_details(&self, origin: &Wire<'_>, index: &L2DSuApiIndex) -> Result<HashMap<i128, Dict>, JobError> {
+        let stored = self.stored_api_details().await?;
         let revision = index.revision();
+        let archived = self.archived_for_good().await?;
         let mut details = HashMap::with_capacity(index.ships.len());
-        let (mut reused, mut fetched, mut requests) = (0usize, 0usize, 0u32);
+        let (mut reused, mut fetched, mut requests, mut from_archive) = (0usize, 0usize, 0u32, 0usize);
         let stale_total = index
             .ships
             .iter()
@@ -927,7 +934,15 @@ impl AzurLaneCrawler {
             }
             let mut skins = Vec::new();
             let mut complete = true;
-            for skin_id in api_ship_skin_ids(ship) {
+            for index_skin in api_ship_skins(ship) {
+                let Some(skin_id) = super::l2d_sources::plain_int(index_skin.get("id")) else {
+                    continue;
+                };
+                if let Some(stub) = archived.get(&skin_id).and_then(|kinds| api_archived_skin_stub(&index_skin, kinds)) {
+                    skins.push(stub);
+                    from_archive += 1;
+                    continue;
+                }
                 let (skin, spent) = self.fetch_api_skin(origin, skin_id, &revision).await.map_err(|waited| {
                     JobError::new(
                         "CrawlRunError",
@@ -962,10 +977,35 @@ impl AzurLaneCrawler {
             }
         }
         log().info(format_args!(
-            "Azur Lane ship details: {} ships, {reused} unchanged, {fetched} fetched, {requests} catalog API requests",
+            "Azur Lane ship details: {} ships, {reused} unchanged, {fetched} fetched, {requests} catalog API requests, \
+             {from_archive} skins taken from the archive",
             index.ships.len()
         ));
         Ok(details)
+    }
+
+    /// The models archived for good from an older asset root (completed, l2d.su), by costume
+    /// id and then model type: what [`frozen_model_ids`] keeps as it is.
+    async fn archived_for_good(&self) -> Result<HashMap<i128, HashMap<String, String>>, JobError> {
+        let mut archived: HashMap<i128, HashMap<String, String>> = HashMap::new();
+        for model in self.archived_models().await? {
+            let entry = &model.entry;
+            if !model.completed
+                || entry.source != super::l2d_sources::CatalogSource::L2dSu
+                || entry.resources.primary_url.is_empty()
+                || is_current_hashed_asset_url(&entry.resources.primary_url)
+            {
+                continue;
+            }
+            if let Some(costume_id) = entry.costume.id {
+                archived
+                    .entry(costume_id)
+                    .or_default()
+                    .entry(entry.r#type.as_str().to_owned())
+                    .or_insert_with(|| entry.resources.primary_url.clone());
+            }
+        }
+        Ok(archived)
     }
 
     /// One skin's detail from the catalog API, with retries; `None` once they are spent (the

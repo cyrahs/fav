@@ -332,3 +332,54 @@ async fn a_lockout_past_the_budget_stops_the_sync_and_keeps_what_is_stored() {
         .expect("count");
     assert_eq!(models, 0);
 }
+
+fn archived_entry(model_id: &str, kind: &str, primary_url: &str) -> serde_json::Value {
+    let payload = json!({
+        "id": model_id,
+        "type": kind,
+        "source": "l2d.su",
+        "character": {"key": "lafei", "id": 10117, "name_zh": "拉菲"},
+        "costume": {"key": "lafei", "id": 101_170, "name_zh": "拉菲"},
+        "resources": {"primary_url": primary_url},
+    });
+    let entry = model_entry_from_dict(&fav_core::pyjson::loads(&payload.to_string()).expect("json")).expect("entry");
+    let text = fav_core::pyjson::dumps(&entry.to_dict(), &fav_core::pyjson::DumpOptions::plain()).expect("dump");
+    serde_json::from_str(&text).expect("json")
+}
+
+#[tokio::test]
+async fn skins_archived_for_good_are_not_asked_for() {
+    let harness = Harness::new().await;
+    let old_live2d = "https://static.l2d.su/al/assets/0123456789abcdef/0123456789abcdef0123456789abcdef.model3.json";
+    let old_painting = "https://static.l2d.su/al/assets/fedcba9876543210/fedcba9876543210fedcba9876543210.json";
+    for (model_id, kind, url) in [
+        ("azurlane:live2d:lafei:lafei", "live2d", old_live2d),
+        ("azurlane:painting:lafei:lafei", "painting", old_painting),
+    ] {
+        harness
+            .seed_model(&super::SeedModel {
+                source: "l2d.su",
+                costume_key: "lafei",
+                costume_id: Some(101_170),
+                completed: true,
+                source_metadata: archived_entry(model_id, kind, url),
+                ..super::SeedModel::new(model_id, kind, "lafei", url)
+            })
+            .await;
+    }
+    let web = catalog_web().await;
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect("update");
+    assert!(!web.urls().contains(&skin_url()), "{:?}", web.urls());
+    let live2d = harness.model("azurlane:live2d:lafei:lafei").await;
+    assert!(live2d.active && live2d.completed, "{live2d:?}");
+    assert_eq!(live2d.primary_url, old_live2d);
+    let painting = harness.model("azurlane:painting:lafei:lafei").await;
+    assert!(painting.active && painting.completed, "{painting:?}");
+    assert_eq!(painting.primary_url, old_painting);
+    // Nothing of the archive was fetched again.
+    assert!(web.urls().iter().all(|seen| !seen.starts_with(ROOT)), "{:?}", web.urls());
+}

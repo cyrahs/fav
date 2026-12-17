@@ -81,6 +81,44 @@ pub fn api_ship_skin_ids(ship: &Dict) -> Vec<i128> {
     }
 }
 
+/// The skins a catalog index entry lists, in order.
+pub fn api_ship_skins(ship: &Dict) -> Vec<Dict> {
+    match ship.get("skins") {
+        Some(Value::List(skins)) => skins.iter().filter_map(Value::as_dict).cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Marks a skin built from the index entry and the archive instead of its detail.
+pub const API_ARCHIVED_SKIN_MARK: &str = "favArchived";
+
+/// A skin whose every model is already archived for good (`archived`: model type, as
+/// `ModelKind::as_str`, to the URL it was archived from), built from its index entry without
+/// asking for its detail: the catalog entries it yields are pinned to the archive anyway, and
+/// the skin-detail API allows only so many requests. `None` when a model it yields (its
+/// painting, and its Live2D or spine model) is not archived.
+pub fn api_archived_skin_stub<S: BuildHasher>(index_skin: &Dict, archived: &HashMap<String, String, S>) -> Option<Dict> {
+    let painting = archived.get("painting")?;
+    let kind = optional_str(index_skin, "modelType");
+    let model = match kind.as_str() {
+        "live2d" | "spine" => Some(archived.get(kind.as_str())?),
+        _ => None,
+    };
+    let mut skin = index_skin.clone();
+    skin.insert("directResources", Value::Bool(true));
+    skin.insert(API_ARCHIVED_SKIN_MARK, Value::Bool(true));
+    let mut paths = Dict::new();
+    paths.insert("paintingPaths", Value::List(vec![Value::Str(painting.clone())]));
+    skin.insert("assetPaths", Value::Dict(paths));
+    if let Some(path) = model {
+        let mut entry = Dict::new();
+        entry.insert("type", Value::Str(kind.clone()));
+        entry.insert("path", Value::Str(path.clone()));
+        skin.insert("model", Value::Dict(entry));
+    }
+    Some(skin)
+}
+
 /// The fingerprint a merged detail is stored under: the ship's index entry, which carries a
 /// new icon hash or a new skin whenever the site changes the ship.
 pub fn api_ship_fingerprint(ship: &Dict) -> String {
