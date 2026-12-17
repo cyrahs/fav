@@ -5,13 +5,6 @@ column app_settings.2 value jsonb not null
 column app_settings.3 updated_at timestamp with time zone not null default CURRENT_TIMESTAMP
 constraint app_settings app_settings_pkey PRIMARY KEY (section)
 index app_settings app_settings_pkey CREATE UNIQUE INDEX app_settings_pkey ON public.app_settings USING btree (section)
-table azurlane_api_lockout
-column azurlane_api_lockout.1 id smallint not null
-column azurlane_api_lockout.2 locked_until double precision not null
-column azurlane_api_lockout.3 retry_after double precision not null default 0
-column azurlane_api_lockout.4 updated_at timestamp with time zone not null default now()
-constraint azurlane_api_lockout azurlane_api_lockout_pkey PRIMARY KEY (id)
-index azurlane_api_lockout azurlane_api_lockout_pkey CREATE UNIQUE INDEX azurlane_api_lockout_pkey ON public.azurlane_api_lockout USING btree (id)
 table azurlane_assets
 column azurlane_assets.1 url text not null
 column azurlane_assets.2 normalized_url text not null default ''::text
@@ -107,6 +100,13 @@ column azurlane_ship_details.4 payload jsonb not null default '{}'::jsonb
 column azurlane_ship_details.5 fetched_at timestamp with time zone not null default now()
 constraint azurlane_ship_details azurlane_ship_details_pkey PRIMARY KEY (ship_group_id)
 index azurlane_ship_details azurlane_ship_details_pkey CREATE UNIQUE INDEX azurlane_ship_details_pkey ON public.azurlane_ship_details USING btree (ship_group_id)
+table azurlane_skin_lockouts
+column azurlane_skin_lockouts.1 skin_id bigint not null
+column azurlane_skin_lockouts.2 locked_until double precision not null
+column azurlane_skin_lockouts.3 retry_after double precision not null default 0
+column azurlane_skin_lockouts.4 updated_at timestamp with time zone not null default now()
+constraint azurlane_skin_lockouts azurlane_skin_lockouts_pkey PRIMARY KEY (skin_id)
+index azurlane_skin_lockouts azurlane_skin_lockouts_pkey CREATE UNIQUE INDEX azurlane_skin_lockouts_pkey ON public.azurlane_skin_lockouts USING btree (skin_id)
 table bd2_assets
 column bd2_assets.1 url text not null
 column bd2_assets.2 normalized_url text not null default ''::text
