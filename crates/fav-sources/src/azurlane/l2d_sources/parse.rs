@@ -225,8 +225,13 @@ fn parse_ship(item: &Value, index: usize) -> Result<L2DSuCharacterSnapshot, PyEr
 /// `_l2d_su_character_key`: the ship's resource name, or `ship-<id>` where the hashed build
 /// replaced it with a digest.
 fn character_key(item: &Dict, context: &str) -> Result<String, PyError> {
-    let resource_key = required_str(item, "resourceKey", context)?;
-    if is_hashed_resource_key(&resource_key) {
+    // The catalog API names no resource key; the index built from it passes the default
+    // skin's painting, or an empty one when the ship has no detail.
+    let resource_key = match item.get("resourceKey") {
+        Some(Value::Str(key)) if !key.is_empty() => required_str(item, "resourceKey", context)?,
+        _ => String::new(),
+    };
+    if resource_key.is_empty() || is_hashed_resource_key(&resource_key) {
         return Ok(format!("ship-{}", required_int(item, "shipGroupId", context)?));
     }
     Ok(resource_key)
@@ -326,7 +331,12 @@ fn skin_snapshot(skin: &Dict, kind: ModelKind, model_key: &str, context: &str) -
     Ok(snapshot)
 }
 
+/// A skin whose assets the source lists outright: the hashed /al/ build (a digest for a
+/// painting name) and the catalog API since 2026-12-07 (`directResources`).
 fn is_hashed_skin(skin: &Dict) -> bool {
+    if matches!(skin.get("directResources"), Some(Value::Bool(true))) {
+        return true;
+    }
     let painting = first_non_empty(optional_str(skin, "painting"), || optional_str(skin, "prefab"));
     is_hashed_resource_key(&painting)
 }
@@ -351,7 +361,10 @@ fn parse_hashed_skin(skin: &Dict, context: &str) -> Result<Vec<L2DSuModelSnapsho
         };
         snapshots.push(hashed_skin_snapshot(skin, kind, &model_key, path, paths, context)?);
     }
-    let painting_path = optional_str(paths, "painting");
+    // The catalog API lists no painting sheet of its own, only the layer index, which names
+    // the sheet; the index then stands in for it until the index is read (see
+    // `painting_resource_specs`).
+    let painting_path = first_non_empty(optional_str(paths, "painting"), || first_painting_path(paths));
     if !painting_path.is_empty() {
         snapshots.push(hashed_skin_snapshot(
             skin,
@@ -382,6 +395,19 @@ fn hashed_skin_snapshot(
     snapshot.painting_index_url = hashed_painting_index_url(paths.get("paintingPaths"), &optional_str(skin, "painting"))?;
     snapshot.hashed = true;
     Ok(snapshot)
+}
+
+fn first_painting_path(paths: &Dict) -> String {
+    match paths.get("paintingPaths") {
+        Some(Value::List(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(py_strip)
+            .find(|path| !path.is_empty())
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
 }
 
 fn hashed_asset_url(paths: &Dict, field_name: &str) -> String {
@@ -429,7 +455,8 @@ fn hashed_painting_index_url(value: Option<&Value>, painting_key: &str) -> Resul
 
 /// `_l2d_su_skin_kind`.
 fn skin_kind(skin: &Dict) -> Option<ModelKind> {
-    let dynamic_type = optional_str(skin, "dynamicType");
+    // The catalog API's `modelType`; the older index's `dynamicType`.
+    let dynamic_type = first_non_empty(optional_str(skin, "modelType"), || optional_str(skin, "dynamicType"));
     if matches!(skin.get("isLive2d"), Some(Value::Bool(true))) || dynamic_type == "live2d" {
         return Some(ModelKind::Live2d);
     }

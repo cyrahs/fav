@@ -16,7 +16,8 @@ use fav_net::reqwest::Method;
 use fav_net::{ClientOptions, ErrorClass, HttpClient, Request, TransportError};
 use fav_runtime::BoxFuture;
 
-use super::catalog::{build_azurlane_model_catalog, l2d_su_primary_ship_index_url, l2d_su_ship_index_url};
+use super::api::{L2DSuApiIndex, parse_l2d_su_api_index};
+use super::catalog::{build_azurlane_model_catalog, l2d_su_api_index_url, l2d_su_primary_ship_index_url, l2d_su_ship_index_url};
 use super::health::build_azurlane_l2d_health_report;
 use super::model::{
     AssetKind, AvailabilityState, AzurLaneL2DHealthReport, AzurLaneModelCatalog, AzurLaneResourceValidationReport, AzurLaneSourceSnapshots,
@@ -236,6 +237,45 @@ async fn fetch_l2d_su_index(
     match parsed {
         Ok(parsed) => Ok((Some(parsed), fetched.metadata, Vec::new())),
         Err(error) if error.class == protected::CLASS || error.class == SOURCE_PARSE_ERROR => {
+            let error = source_error(
+                SourceErrorKind::Parse,
+                with_content_type(error.message, &response),
+                &fetched.metadata,
+            );
+            Ok((None, fetched.metadata, vec![error]))
+        }
+        Err(error) if error.class == SOURCE_SCHEMA_ERROR => {
+            let error = source_error(SourceErrorKind::Schema, error.message, &fetched.metadata);
+            Ok((None, fetched.metadata, vec![error]))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// A region's catalog API index, as [`fetch_l2d_su_index`] fetches the older ship index:
+/// `None` with the errors when the request or the payload failed. `Err` is an exception
+/// Python would not catch.
+pub async fn fetch_l2d_su_api_index(
+    client: &dyn Fetch,
+    region: &str,
+    clock: Clock<'_>,
+) -> Result<(Option<L2DSuApiIndex>, SourceFetchMetadata, Vec<SourceSnapshotError>), PyError> {
+    let url = l2d_su_api_index_url(region);
+    let fetched = fetch_source(client, &url, clock).await;
+    if let Some(error) = fetched.error {
+        return Ok((None, fetched.metadata, vec![error]));
+    }
+    let Some(response) = fetched.response else {
+        let error = source_error(
+            SourceErrorKind::Network,
+            "Fetch did not return a response".to_owned(),
+            &fetched.metadata,
+        );
+        return Ok((None, fetched.metadata, vec![error]));
+    };
+    match parse_l2d_su_api_index(&response.text()) {
+        Ok(index) => Ok((Some(index), fetched.metadata, Vec::new())),
+        Err(error) if error.class == SOURCE_PARSE_ERROR => {
             let error = source_error(
                 SourceErrorKind::Parse,
                 with_content_type(error.message, &response),

@@ -2897,7 +2897,8 @@
                     "path": "collection/azurlane",
                     "origin_proxy": "",
                     "origin_connect_host": "static.l2d.su",
-                    "origin_request_interval_seconds": 1.0
+                    "origin_request_interval_seconds": 1.0,
+                    "browser_proxy": ""
                   },
                   "missing_fields": []
                 },
@@ -3490,7 +3491,8 @@
                     "path": "collection/azurlane",
                     "origin_proxy": "",
                     "origin_connect_host": "static.l2d.su",
-                    "origin_request_interval_seconds": 1.0
+                    "origin_request_interval_seconds": 1.0,
+                    "browser_proxy": ""
                   },
                   "missing_fields": []
                 },
@@ -4741,7 +4743,8 @@
                     "path": "collection/azurlane",
                     "origin_proxy": "",
                     "origin_connect_host": "static.l2d.su",
-                    "origin_request_interval_seconds": 1.0
+                    "origin_request_interval_seconds": 1.0,
+                    "browser_proxy": ""
                   },
                   "missing_fields": []
                 },

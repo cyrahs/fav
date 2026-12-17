@@ -2,6 +2,7 @@
 //! the l2d.su URL helpers.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::hash::BuildHasher;
 
 use fav_core::pyjson::{Dict, Value};
@@ -15,8 +16,9 @@ use super::model::{
 };
 use super::parse::{spine_parts_manifest_url, spine_resource_manifest};
 use super::{
-    CATALOG_VARIANT_TOKEN_SIZE, L2D_SU_ARCHIVED_ASSET_BASE_URLS, L2D_SU_ASSET_BASE_URL, L2D_SU_AUDIO_BASE_URL, L2D_SU_PRIMARY_REGION,
-    L2D_SU_STATIC_BASE_URL, NAGAMI_LIVE2D_BASE_URL, blake2b_hex, catalog_entry_id, catalog_key, nfkc, split,
+    CATALOG_VARIANT_TOKEN_SIZE, L2D_ONLINE_ASSET_BASE_URL, L2D_ONLINE_ASSET_ROOT, L2D_SU_API_BASE_URL, L2D_SU_ARCHIVED_ASSET_BASE_URLS,
+    L2D_SU_ASSET_BASE_URL, L2D_SU_AUDIO_BASE_URL, L2D_SU_PRIMARY_REGION, L2D_SU_STATIC_BASE_URL, NAGAMI_LIVE2D_BASE_URL, blake2b_hex,
+    catalog_entry_id, catalog_key, nfkc, split,
 };
 use crate::PyError;
 
@@ -37,12 +39,32 @@ pub fn l2d_su_ship_detail_url(ship_id: i128, region: &str) -> String {
     format!("https://static.l2d.su/al/data/ships/{region}/{ship_id}.json")
 }
 
-/// `_l2d_su_static_url`: a path below the asset root; an absolute URL stays as it is.
+/// `l2d_su_api_index_url`: a region's ship index from the catalog API.
+pub fn l2d_su_api_index_url(region: &str) -> String {
+    format!("{L2D_SU_API_BASE_URL}/{region}")
+}
+
+/// `l2d_su_api_skin_url`: one skin's detail from the catalog API. `revision` is the index's
+/// `catalogRevision`, as the site's own front end sends it.
+pub fn l2d_su_api_skin_url(region: &str, skin_id: i128, revision: &str) -> String {
+    let mut url = format!("{L2D_SU_API_BASE_URL}/{region}/skins/{skin_id}");
+    if !revision.is_empty() {
+        let _ = write!(url, "?revision={}", fav_core::pyurl::quote(revision, ""));
+    }
+    url
+}
+
+/// `_l2d_su_static_url`: a path below the asset root; an absolute URL stays as it is. The
+/// catalog API names its assets from the root of static.l2d.online (`azurlane/assets/...`).
 pub fn l2d_su_static_url(path: &str) -> String {
     if path.starts_with("http://") || path.starts_with("https://") {
         return path.to_owned();
     }
-    format!("{L2D_SU_STATIC_BASE_URL}/{}", path.trim_start_matches('/'))
+    let path = path.trim_start_matches('/');
+    if path.starts_with("azurlane/") {
+        return format!("{L2D_ONLINE_ASSET_ROOT}{path}");
+    }
+    format!("{L2D_SU_STATIC_BASE_URL}/{path}")
 }
 
 pub fn l2d_su_painting_url(painting_key: &str) -> String {
@@ -69,23 +91,35 @@ pub fn l2d_su_icon_url(icon_path: &str) -> String {
     format!("{L2D_SU_STATIC_BASE_URL}/{icon_path}.webp")
 }
 
+/// `l2d_su_voice_url`: a voice by its path. The catalog API gives the asset path itself
+/// (`azurlane/assets/<hash>/<hash>.ogg`); before it, a cue path without the extension.
 pub fn l2d_su_voice_url(voice_path: &str) -> String {
+    if voice_path.starts_with("http://") || voice_path.starts_with("https://") || voice_path.starts_with("azurlane/") {
+        return l2d_su_static_url(voice_path);
+    }
     format!("{L2D_SU_AUDIO_BASE_URL}/{voice_path}.ogg")
 }
 
-/// `is_hashed_asset_url`: whether `url` names a file of the hashed /al/ build
-/// (`<16 hex>/<32 hex>.<ext>`). Those names never existed under an older root.
-pub fn is_hashed_asset_url(url: &str) -> bool {
-    let prefix = format!("{L2D_SU_ASSET_BASE_URL}/");
-    if !url.starts_with(&prefix) {
+/// Whether `url` sits below `prefix` with a hashed name (`<16 hex>/<32 hex>.<ext>`).
+fn is_hashed_below(url: &str, prefix: &str) -> bool {
+    let Some(path) = url.strip_prefix(prefix) else {
         return false;
-    }
-    // The prefix fixes the netloc, so urlsplit cannot refuse the URL.
-    let Ok(parts) = split(url) else { return false };
-    let path = parts.path.strip_prefix("/al/assets/").unwrap_or(&parts.path);
+    };
     let bytes = path.as_bytes();
     let hex = |range: &[u8]| range.iter().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'));
     bytes.len() >= 50 && hex(&bytes[..16]) && bytes[16] == b'/' && hex(&bytes[17..49]) && bytes[49] == b'.'
+}
+
+/// `is_hashed_asset_url`: whether `url` names a file of the hashed build, on /al/ (from
+/// 2026-10-31) or on static.l2d.online (from 2026-12-07). Those names never existed under an
+/// older root.
+pub fn is_hashed_asset_url(url: &str) -> bool {
+    is_hashed_below(url, &format!("{L2D_SU_ASSET_BASE_URL}/")) || is_current_hashed_asset_url(url)
+}
+
+/// Whether `url` names a hashed file of the current asset root (static.l2d.online).
+pub fn is_current_hashed_asset_url(url: &str) -> bool {
+    is_hashed_below(url, &format!("{L2D_ONLINE_ASSET_BASE_URL}/"))
 }
 
 /// `l2d_su_legacy_asset_urls`: the URLs `url` may have been archived under before the CDN
@@ -699,7 +733,10 @@ fn pinned_entry(
     pinned.id.clone_from(&previous.id);
     pinned.character.key.clone_from(&previous.character.key);
     pinned.costume.key.clone_from(&previous.costume.key);
-    if !archived.completed || is_hashed_asset_url(&previous.resources.primary_url) {
+    // A completed model keeps the files it was archived with, unless they are the current
+    // hashed build's (whose URLs are stable until the site renames them again): an archive
+    // from an older root stays as it is rather than being fetched again under new names.
+    if !archived.completed || is_current_hashed_asset_url(&previous.resources.primary_url) {
         return pinned;
     }
     pinned.source = previous.source;

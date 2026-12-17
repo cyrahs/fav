@@ -753,6 +753,10 @@ pub struct AzurLane {
     pub origin_connect_host: String,
     /// Spacing between l2d.su origin requests.
     pub origin_request_interval_seconds: f64,
+    /// Plain-HTTP proxy that fetches l2d.su's hosts inside a real browser; empty is direct.
+    /// Every request for l2d.su, api.l2d.su, static.l2d.su and static.l2d.online goes there
+    /// as `http://`, since l2d.su's Cloudflare blocks every non-browser client.
+    pub browser_proxy: String,
 }
 
 impl Model for AzurLane {
@@ -769,6 +773,7 @@ impl Model for AzurLane {
             || 1.0,
             after(float, non_negative_seconds("origin_request_interval_seconds")),
         );
+        let browser_proxy = fields.optional("browser_proxy", String::new, stripped_string);
         fields.finish(
             || {
                 Some(Self {
@@ -777,6 +782,7 @@ impl Model for AzurLane {
                     origin_proxy: origin_proxy?,
                     origin_connect_host: origin_connect_host?,
                     origin_request_interval_seconds: origin_request_interval_seconds?,
+                    browser_proxy: browser_proxy?,
                 })
             },
             |_| Ok(()),
@@ -790,6 +796,7 @@ impl Model for AzurLane {
         entries.push(("origin_proxy", Value::Str(self.origin_proxy.clone())));
         entries.push(("origin_connect_host", Value::Str(self.origin_connect_host.clone())));
         entries.push(("origin_request_interval_seconds", dump_float(self.origin_request_interval_seconds)));
+        entries.push(("browser_proxy", Value::Str(self.browser_proxy.clone())));
         dict(entries)
     }
 }

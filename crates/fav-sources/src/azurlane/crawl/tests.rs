@@ -27,6 +27,7 @@ use crate::azurlane::l2d_sources::{
 };
 use crate::testutil::{FakeWeb, Reply, Seen};
 
+mod api;
 mod clients;
 mod manifests;
 mod origin;
@@ -280,6 +281,7 @@ impl Web {
             source: self.client(source_client_options(Duration::from_secs(30))),
             origin_source: None,
             origin: None,
+            browser: None,
         }
     }
 }
@@ -361,6 +363,11 @@ impl Harness {
     }
 
     fn crawler_with(&self, clients: Clients, pacing: Pacing) -> AzurLaneCrawler {
+        self.api_crawler_with(clients, pacing).with_legacy_index()
+    }
+
+    /// A crawler that reads the catalog API, as production does since 2026-12-07.
+    fn api_crawler_with(&self, clients: Clients, pacing: Pacing) -> AzurLaneCrawler {
         AzurLaneCrawler::new(&self.root().to_string_lossy(), clients, self.db.clone(), pacing)
             .with_sleeper(RecordingSleeper::new().sleeper())
             .with_jitter(Arc::new(|| 0), Arc::new(|_| 0.0))

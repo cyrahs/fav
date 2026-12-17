@@ -19,6 +19,7 @@ use fav_core::pyurl::{SplitResult, urlsplit};
 
 use crate::PyError;
 
+pub mod api;
 pub mod catalog;
 pub mod fetch;
 pub mod health;
@@ -26,6 +27,7 @@ pub mod model;
 pub mod parse;
 pub mod resources;
 
+pub use api::*;
 pub use catalog::*;
 pub use fetch::*;
 pub use health::*;
@@ -56,6 +58,16 @@ pub const L2D_SU_ARCHIVED_ASSET_BASE_URLS: [&str; 4] = [
     L2D_SU_LEGACY_STATIC_BASE_URL,
 ];
 pub const L2D_SU_REFERER: &str = "https://l2d.su/";
+/// Since 2026-12-07 the site reads its Azur Lane catalog from this API (plain JSON): one
+/// index per region, and each skin's detail (model, painting, faces, voices) on its own.
+pub const L2D_SU_API_BASE_URL: &str = "https://api.l2d.su/api/catalogs/azurlane";
+/// The asset root since 2026-12-07; the API names assets below it (`azurlane/assets/<16 hex>/<32
+/// hex>.<ext>`, the same hashed names and AZP2 envelopes as /al/ had).
+pub const L2D_ONLINE_ASSET_ROOT: &str = "https://static.l2d.online/";
+pub const L2D_ONLINE_ASSET_BASE_URL: &str = "https://static.l2d.online/azurlane/assets";
+/// The hosts l2d.su's Cloudflare refuses to anything but a browser: with a browser proxy
+/// configured, every request for them goes through it.
+pub const L2D_SU_BROWSER_HOSTS: [&str; 4] = ["l2d.su", "api.l2d.su", "static.l2d.su", "static.l2d.online"];
 pub const L2D_SU_PRIMARY_REGION: &str = "CN";
 pub const L2D_SU_ENGLISH_REGION: &str = "EN";
 /// nagami moved the mapping under a per-server directory on 2026-11-03; the CN, EN and JP

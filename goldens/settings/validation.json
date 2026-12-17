@@ -130,7 +130,8 @@
             "path": "collection/azurlane",
             "origin_proxy": "",
             "origin_connect_host": "static.l2d.su",
-            "origin_request_interval_seconds": 1.0
+            "origin_request_interval_seconds": 1.0,
+            "browser_proxy": ""
           },
           "hanime1": {
             "cron": "0 */6 * * *",
@@ -354,7 +355,8 @@
         "path": "collection/azurlane",
         "origin_proxy": "",
         "origin_connect_host": "static.l2d.su",
-        "origin_request_interval_seconds": 1.0
+        "origin_request_interval_seconds": 1.0,
+        "browser_proxy": ""
       },
       "runnable": []
     },
@@ -2256,7 +2258,8 @@
         "path": "collection/azurlane",
         "origin_proxy": "http://p",
         "origin_connect_host": "",
-        "origin_request_interval_seconds": 0.0
+        "origin_request_interval_seconds": 0.0,
+        "browser_proxy": ""
       },
       "runnable": []
     },
@@ -2288,7 +2291,8 @@
         "path": "collection/azurlane",
         "origin_proxy": "",
         "origin_connect_host": "static.l2d.su",
-        "origin_request_interval_seconds": null
+        "origin_request_interval_seconds": null,
+        "browser_proxy": ""
       },
       "runnable": []
     },
@@ -3500,7 +3504,8 @@
             "path": "collection/azurlane",
             "origin_proxy": "",
             "origin_connect_host": "static.l2d.su",
-            "origin_request_interval_seconds": 1.0
+            "origin_request_interval_seconds": 1.0,
+            "browser_proxy": ""
           },
           "hanime1": {
             "cron": "0 */6 * * *",

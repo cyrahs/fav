@@ -390,13 +390,15 @@ async fn crawl_matches_the_baseline() {
             source: client(source_client_options(Duration::from_secs(30))),
             origin_source: None,
             origin: None,
+            browser: None,
         };
         let sleeper = RecordingSleeper::new();
         let crawler = AzurLaneCrawler::new(&root_text, clients, db.clone(), super::tests::test_pacing())
             .with_sleeper(sleeper.sleeper())
             .with_jitter(Arc::new(|| 0), Arc::new(|_| 0.0))
             .with_clock(Arc::new(|| Utc.with_ymd_and_hms(2026, 5, 1, 0, 0, 0).single().expect("time")))
-            .with_plain_http();
+            .with_plain_http()
+            .with_legacy_index();
         let error = match crawler.update().await {
             Ok(()) => String::new(),
             Err(error) => format!("{}: {}", error.class_name(), error.message()),

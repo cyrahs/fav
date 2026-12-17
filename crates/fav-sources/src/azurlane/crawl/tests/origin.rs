@@ -62,6 +62,7 @@ async fn run_with_origin_split(harness: &Harness, origin: &Web, direct: &Web, or
         source: direct.client(source_client_options(Duration::from_secs(30))),
         origin_source: Some(origin.client(source_client_options(Duration::from_secs(30)))),
         origin: Some(origin.client(origin_client_options("", ""))),
+        browser: None,
     };
     harness
         .crawler_with(

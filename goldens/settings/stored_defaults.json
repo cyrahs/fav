@@ -26,7 +26,7 @@
     },
     {
       "section": "web.azurlane",
-      "stored": "{\"cron\": \"0 */6 * * *\", \"enabled\": false, \"notify\": true, \"path\": \"collection/azurlane\", \"origin_proxy\": \"\", \"origin_connect_host\": \"static.l2d.su\", \"origin_request_interval_seconds\": 1.0}"
+      "stored": "{\"cron\": \"0 */6 * * *\", \"enabled\": false, \"notify\": true, \"path\": \"collection/azurlane\", \"origin_proxy\": \"\", \"origin_connect_host\": \"static.l2d.su\", \"origin_request_interval_seconds\": 1.0, \"browser_proxy\": \"\"}"
     },
     {
       "section": "web.hanime1",
