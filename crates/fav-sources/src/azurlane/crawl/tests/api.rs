@@ -283,29 +283,62 @@ fn rate_limited(seconds: &str) -> crate::testutil::Reply {
     }
 }
 
-#[tokio::test]
-async fn a_rate_limited_skin_is_waited_out_without_using_up_its_tries() {
-    let harness = Harness::new().await;
-    let limited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = std::sync::Arc::clone(&limited);
-    let web = Web::start(move |_, request| {
-        if request == skin_url() && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1 {
-            return rate_limited("300");
+fn two_ships(locked_skin: i128) -> impl Fn(&str, &str) -> crate::testutil::Reply + Send + Sync + 'static {
+    let locked = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, locked_skin, "r1");
+    move |_, request| {
+        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
+            ok(
+                index_of("CN", &[index_ship(10118, 101_180, "西姆斯"), index_ship(10117, 101_170, "拉菲")]),
+                "application/json",
+            )
+        } else if request == locked {
+            rate_limited("30000")
+        } else {
+            catalog_reply(request)
         }
-        catalog_reply(request)
-    })
-    .await;
+    }
+}
+
+#[tokio::test]
+async fn a_locked_skin_is_put_off_until_its_lockout_ends_and_the_rest_go_on() {
+    let harness = Harness::new().await;
+    let locked = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, 101_180, "r1");
+    let web = Web::start(two_ships(101_180)).await;
+    let sleeper = fav_net::retry::RecordingSleeper::new();
+    // A lockout far past the run's budget does not stop it: only that skin is locked.
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .with_sleeper(sleeper.sleeper())
+        .update()
+        .await
+        .expect("the locked skin is put off");
+    assert!(sleeper.delays().iter().all(|delay| *delay < 3600.0), "{:?}", sleeper.delays());
+    assert_eq!(web.urls().iter().filter(|seen| **seen == locked).count(), 1);
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
+    let (until, asked): (f64, f64) = sqlx::query_as("SELECT locked_until, retry_after FROM azurlane_skin_lockouts WHERE skin_id = 101180")
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("lockout row");
+    assert!((asked - 30000.0).abs() < 1e-9);
+    #[allow(clippy::cast_precision_loss)]
+    let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
+    assert!(until > now + 29000.0, "{until} vs {now}");
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM azurlane_ship_details WHERE ship_group_id = 10118")
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("count");
+    assert_eq!(stored, 0);
+    // The next run does not ask for it while the lockout lasts.
     harness
         .api_crawler_with(web.clients(), test_pacing())
         .update()
         .await
-        .expect("update");
-    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
-    assert_eq!(web.urls().iter().filter(|seen| **seen == skin_url()).count(), 2);
+        .expect("second update");
+    assert_eq!(web.urls().iter().filter(|seen| **seen == locked).count(), 1);
 }
 
 #[test]
-fn a_lockout_is_the_longer_of_the_header_and_the_body_up_to_an_hour() {
+fn a_lockout_is_the_longer_of_the_header_and_the_body() {
     use super::super::api_lockout_seconds;
     let now = chrono::Utc::now();
     let body = r#"{"error":{"code":"rate_limited","message":"Too many attempts","retryAfter":820}}"#;
@@ -315,107 +348,87 @@ fn a_lockout_is_the_longer_of_the_header_and_the_body_up_to_an_hour() {
     assert!((api_lockout_seconds("86400", "", now) - 86400.0).abs() < 1e-9);
 }
 
-#[tokio::test]
-async fn a_lockout_is_recorded_and_the_next_run_waits_it_out_before_asking() {
-    let harness = Harness::new().await;
-    let limited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = std::sync::Arc::clone(&limited);
-    let web = Web::start(move |_, request| {
-        if request == skin_url() && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2 {
-            return rate_limited("7200");
+fn three_ships_all_limited(seconds: &'static str, times: usize) -> impl Fn(&str, &str) -> crate::testutil::Reply + Send + Sync + 'static {
+    let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    move |_, request| {
+        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
+            ok(
+                index_of(
+                    "CN",
+                    &[
+                        index_ship(10118, 101_180, "西姆斯"),
+                        index_ship(10119, 101_190, "哈曼"),
+                        index_ship(10117, 101_170, "拉菲"),
+                    ],
+                ),
+                "application/json",
+            )
+        } else if request.contains("/skins/") && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < times {
+            rate_limited(seconds)
+        } else {
+            catalog_reply(request)
         }
-        catalog_reply(request)
-    })
-    .await;
-    // The first run sits out two lockouts, gives the skin up and records the second.
+    }
+}
+
+#[tokio::test]
+async fn three_locked_skins_in_a_row_are_a_lockout_of_the_whole_api_and_are_waited_out() {
+    let harness = Harness::new().await;
+    let web = Web::start(three_ships_all_limited("600", 3)).await;
+    let sleeper = fav_net::retry::RecordingSleeper::new();
+    // The first two skins are put off; the third makes three in a row, so the run waits the
+    // lockout out and asks for that skin again.
     harness
         .api_crawler_with(web.clients(), test_pacing())
+        .with_sleeper(sleeper.sleeper())
         .update()
         .await
-        .expect_err("the skin stayed locked");
-    let (until, asked): (f64, f64) = sqlx::query_as("SELECT locked_until, retry_after FROM azurlane_api_lockout WHERE id = 1")
+        .expect("update");
+    assert!(
+        sleeper.delays().iter().any(|delay| (*delay - 630.0).abs() < 1e-9),
+        "{:?}",
+        sleeper.delays()
+    );
+    let third = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, 101_170, "r1");
+    assert_eq!(web.urls().iter().filter(|seen| **seen == third).count(), 2);
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
+    let whole: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM azurlane_skin_lockouts WHERE skin_id = 0")
         .fetch_one(harness.db.pool())
         .await
-        .expect("lockout row");
-    assert!((asked - 7200.0).abs() < 1e-9);
+        .expect("count");
+    assert_eq!(whole, 1);
+}
+
+#[tokio::test]
+async fn a_recorded_lockout_of_the_whole_api_is_waited_out_before_asking() {
+    let harness = Harness::new().await;
+    let web = catalog_web().await;
     #[allow(clippy::cast_precision_loss)]
     let now = chrono::Utc::now().timestamp_millis() as f64 / 1000.0;
-    assert!(until > now + 7000.0, "{until} vs {now}");
-    // The next run waits the rest of it out first, then asks once.
+    sqlx::query("INSERT INTO azurlane_skin_lockouts (skin_id, locked_until) VALUES (0, $1)")
+        .bind(now + 7200.0)
+        .execute(harness.db.pool())
+        .await
+        .expect("insert");
     let sleeper = fav_net::retry::RecordingSleeper::new();
     harness
         .api_crawler_with(web.clients(), test_pacing())
         .with_sleeper(sleeper.sleeper())
         .update()
         .await
-        .expect("second update");
+        .expect("update");
     assert!(
         sleeper.delays().first().is_some_and(|delay| *delay > 7000.0),
         "{:?}",
         sleeper.delays()
     );
-    assert_eq!(web.urls().iter().filter(|seen| **seen == skin_url()).count(), 3);
-    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
-}
-
-#[tokio::test]
-async fn a_skin_that_stays_locked_is_given_up_and_the_rest_go_on() {
-    let harness = Harness::new().await;
-    let locked = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, 101_180, "r1");
-    let answered = locked.clone();
-    let web = Web::start(move |_, request| {
-        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
-            ok(
-                index_of("CN", &[index_ship(10118, 101_180, "西姆斯"), index_ship(10117, 101_170, "拉菲")]),
-                "application/json",
-            )
-        } else if request == answered {
-            rate_limited("300")
-        } else {
-            catalog_reply(request)
-        }
-    })
-    .await;
-    let error = harness
-        .api_crawler_with(web.clients(), test_pacing())
-        .update()
-        .await
-        .expect_err("one skin stayed locked");
-    assert!(
-        error.message().contains("skin 101180: HTTP 429 after 2 lockouts"),
-        "{}",
-        error.message()
-    );
-    assert_eq!(web.urls().iter().filter(|seen| **seen == locked).count(), 2);
-    // The ship after it was still asked for and archived.
     assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
 }
 
 #[tokio::test]
 async fn a_lockout_past_the_budget_stops_the_sync_and_keeps_what_is_stored() {
     let harness = Harness::new().await;
-    // Each skin sits out two hour-long lockouts and is given up; the third skin's second
-    // lockout runs past the six-hour budget.
-    let web = Web::start(move |_, request| {
-        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
-            ok(
-                index_of(
-                    "CN",
-                    &[
-                        index_ship(10117, 101_170, "拉菲"),
-                        index_ship(10118, 101_180, "西姆斯"),
-                        index_ship(10119, 101_190, "哈曼"),
-                    ],
-                ),
-                "application/json",
-            )
-        } else if request.contains("/skins/") {
-            rate_limited("3600")
-        } else {
-            catalog_reply(request)
-        }
-    })
-    .await;
+    let web = Web::start(three_ships_all_limited("30000", usize::MAX)).await;
     let error = harness
         .api_crawler_with(web.clients(), test_pacing())
         .update()

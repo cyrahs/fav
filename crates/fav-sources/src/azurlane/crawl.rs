@@ -102,9 +102,12 @@ const API_MAX_INTERVAL_SECONDS: f64 = 60.0;
 /// The most a run waits out lockouts before it stops the sync; the ships stored so far are
 /// kept, and the next run carries on from there.
 const API_LOCKOUT_BUDGET_SECONDS: f64 = 6.0 * 3600.0;
-/// The lockouts one skin may sit out before the run gives it up and goes on to the next:
-/// the API can keep one skin locked for hours while others still answer.
-const API_SKIN_LOCKOUTS: u32 = 2;
+/// The API locks single skins out, for hours, while the others still answer: a 429 puts that
+/// skin off until its lockout ends, this run and the next ones. Only this many 429s in a
+/// row, on different skins, are taken for a lockout of the whole API, which is waited out.
+const API_GLOBAL_LOCKOUT_STREAK: u32 = 3;
+/// The `skin_id` under which the whole API's lockout is kept.
+const API_WHOLE_LOCKOUT_KEY: i64 = 0;
 /// The longest lockout the run sits out in one go. The API's `Retry-After` is honoured in
 /// full up to this: asking again before it lapses only makes the lockout longer.
 const API_LOCKOUT_MAX_SECONDS: f64 = API_LOCKOUT_BUDGET_SECONDS;
@@ -582,6 +585,10 @@ pub struct AzurLaneCrawler {
     /// The spacing of catalog API skin requests beyond the origin interval, and the seconds
     /// this run spent waiting out lockouts.
     api_pacing: Mutex<(f64, f64)>,
+    /// The catalog API's 429s in a row, on different skins.
+    api_streak: std::sync::atomic::AtomicU32,
+    /// The skins put off this run because the API has them locked, logged when it ends.
+    api_deferred: Mutex<Vec<String>>,
     /// [`MANIFEST_CHARACTER_BATCH`]; tests shrink it.
     manifest_batch: i64,
     /// Tests only: how many asset queries the manifests took.
@@ -706,6 +713,8 @@ impl AzurLaneCrawler {
             api_details: Mutex::new(None),
             api_failures: Mutex::new(Vec::new()),
             api_pacing: Mutex::new((0.0, 0.0)),
+            api_streak: std::sync::atomic::AtomicU32::new(0),
+            api_deferred: Mutex::new(Vec::new()),
             manifest_batch: MANIFEST_CHARACTER_BATCH,
             #[cfg(test)]
             manifest_asset_queries: std::sync::atomic::AtomicUsize::new(0),
@@ -844,6 +853,8 @@ impl AzurLaneCrawler {
     async fn fetch_api_snapshots(&self) -> Result<AzurLaneSourceSnapshots, JobError> {
         self.api_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         *self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (0.0, 0.0);
+        self.api_streak.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.api_deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
         let source = self.wire(&self.clients.source);
         let origin = self.wire(self.clients.origin_source.as_ref().unwrap_or(&self.clients.source));
         let clock = || self.now_iso();
@@ -923,9 +934,11 @@ impl AzurLaneCrawler {
                     .is_none_or(|(fingerprint, _, _)| *fingerprint != api_ship_fingerprint(ship))
             })
             .count();
-        if stale_total > 0 {
-            self.wait_out_recorded_lockout(stale_total).await?;
-        }
+        let locked = if stale_total > 0 {
+            self.wait_out_recorded_lockouts(stale_total).await?
+        } else {
+            HashMap::new()
+        };
         for ship in &index.ships {
             let ship_id = api_ship_id(ship);
             let fingerprint = api_ship_fingerprint(ship);
@@ -952,16 +965,21 @@ impl AzurLaneCrawler {
                     from_archive += 1;
                     continue;
                 }
-                let (skin, spent) = self.fetch_api_skin(origin, skin_id, &revision).await.map_err(|waited| {
-                    JobError::new(
-                        "CrawlRunError",
-                        format!(
-                            "l2d.su kept rate-limiting the catalog API ({:.0} min waited); {stored_now} of {stale_total} changed ships \
+                let (skin, spent) = if let Some(remaining) = locked.get(&skin_id) {
+                    self.defer_api_skin(skin_id, *remaining);
+                    (None, 0)
+                } else {
+                    self.fetch_api_skin(origin, skin_id, &revision).await.map_err(|waited| {
+                        JobError::new(
+                            "CrawlRunError",
+                            format!(
+                                "l2d.su kept rate-limiting the catalog API ({:.0} min waited); {stored_now} of {stale_total} changed ships \
                              are stored and the next run carries on from there",
-                            waited / 60.0
-                        ),
-                    )
-                })?;
+                                waited / 60.0
+                            ),
+                        )
+                    })?
+                };
                 requests += spent;
                 if let Some(skin) = skin {
                     skins.push(skin);
@@ -1000,34 +1018,40 @@ impl AzurLaneCrawler {
         millis / 1000.0
     }
 
-    /// Keep when the catalog API lets this client ask again, so the next run does not ask
-    /// inside the lockout. A failure to store it is only logged.
-    async fn record_api_lockout(&self, lockout: f64, asked: f64) {
+    /// Keep when the catalog API lets this client ask for `skin_id` again (0: for anything),
+    /// so no run asks inside the lockout. A failure to store it is only logged.
+    async fn record_api_lockout(&self, skin_id: i64, lockout: f64, asked: f64) {
         let stored = sqlx::query(
-            "INSERT INTO azurlane_api_lockout (id, locked_until, retry_after, updated_at) VALUES (1, $1, $2, NOW())
-            ON CONFLICT (id) DO UPDATE SET locked_until = excluded.locked_until, retry_after = excluded.retry_after,
+            "INSERT INTO azurlane_skin_lockouts (skin_id, locked_until, retry_after, updated_at) VALUES ($1, $2, $3, NOW())
+            ON CONFLICT (skin_id) DO UPDATE SET locked_until = excluded.locked_until, retry_after = excluded.retry_after,
                 updated_at = NOW();",
         )
+        .bind(skin_id)
         .bind(self.epoch_seconds() + lockout)
         .bind(asked)
         .execute(self.db.pool())
         .await;
         if let Err(error) = stored {
-            log().warning(format_args!("Could not store the catalog API lockout: {error}"));
+            log().warning(format_args!("Could not store the catalog API lockout of skin {skin_id}: {error}"));
         }
     }
 
-    /// Sit out a lockout an earlier run recorded before asking the catalog API anything; it
-    /// counts toward the run's lockout budget.
-    async fn wait_out_recorded_lockout(&self, stale_total: usize) -> Result<(), JobError> {
-        let locked_until: Option<f64> = sqlx::query_scalar("SELECT locked_until FROM azurlane_api_lockout WHERE id = 1;")
-            .fetch_optional(self.db.pool())
+    /// The skins still locked out, with the seconds left, after sitting out a lockout of the
+    /// whole API that is still on (counted toward the run's lockout budget).
+    async fn wait_out_recorded_lockouts(&self, stale_total: usize) -> Result<HashMap<i128, f64>, JobError> {
+        let now = self.epoch_seconds();
+        let rows: Vec<(i64, f64)> = sqlx::query_as("SELECT skin_id, locked_until FROM azurlane_skin_lockouts WHERE locked_until > $1;")
+            .bind(now)
+            .fetch_all(self.db.pool())
             .await
             .map_err(|error| db_job_error(&fav_db::DbError::Sqlx(error)))?;
-        let remaining = locked_until.map_or(0.0, |until| until - self.epoch_seconds());
-        if remaining <= 0.0 {
-            return Ok(());
-        }
+        let mut locked: HashMap<i128, f64> = rows
+            .into_iter()
+            .map(|(skin_id, until)| (i128::from(skin_id), until - now))
+            .collect();
+        let Some(remaining) = locked.remove(&i128::from(API_WHOLE_LOCKOUT_KEY)) else {
+            return Ok(locked);
+        };
         if remaining > API_LOCKOUT_BUDGET_SECONDS {
             return Err(JobError::new(
                 "CrawlRunError",
@@ -1043,7 +1067,19 @@ impl AzurLaneCrawler {
             "l2d.su's catalog API lockout from an earlier run lasts {remaining:.0} s more; waiting it out"
         ));
         (self.sleeper)(remaining).await;
-        Ok(())
+        Ok(locked
+            .into_iter()
+            .map(|(skin_id, left)| (skin_id, left - remaining))
+            .filter(|(_, left)| *left > 0.0)
+            .collect())
+    }
+
+    /// Put a locked skin off: the ship is not stored and is asked for again once it is free.
+    fn defer_api_skin(&self, skin_id: i128, remaining: f64) {
+        self.api_deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("skin {skin_id} ({:.0} min)", remaining / 60.0));
     }
 
     /// The models archived for good from an older asset root (completed, l2d.su), by costume
@@ -1071,9 +1107,9 @@ impl AzurLaneCrawler {
     }
 
     /// One skin's detail from the catalog API, with retries; `None` once they are spent (the
-    /// failure is kept for the end of the run). The count is the requests it took. A 429 is
-    /// waited out without using up a try, up to [`API_SKIN_LOCKOUTS`] times for the skin;
-    /// `Err` is the seconds waited once the run's lockout budget is spent.
+    /// failure is kept for the end of the run) or when the API has the skin locked (it is put
+    /// off). The count is the requests it took. A lockout of the whole API is waited out
+    /// without using up a try; `Err` is the seconds waited once the run's budget is spent.
     async fn fetch_api_skin(&self, origin: &Wire<'_>, skin_id: i128, revision: &str) -> Result<(Option<Dict>, u32), f64> {
         let url = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, skin_id, revision);
         let mut last_error = String::new();
@@ -1094,28 +1130,41 @@ impl AzurLaneCrawler {
                 Ok(response) if response.status == 429 => {
                     let header = response.header("retry-after");
                     let asked = api_lockout_seconds(&header, &response.text(), (self.clock)());
-                    let lockout = asked.min(API_LOCKOUT_MAX_SECONDS) + API_LOCKOUT_MARGIN_SECONDS;
-                    self.record_api_lockout(lockout, asked).await;
-                    let (interval, waited) = {
+                    let key = i64::try_from(skin_id).unwrap_or(API_WHOLE_LOCKOUT_KEY);
+                    self.record_api_lockout(key, asked + API_LOCKOUT_MARGIN_SECONDS, asked).await;
+                    let streak = self.api_streak.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                    let interval = {
                         let mut pacing = self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let base = self.pacing.origin_request_interval_seconds.max(1.0);
                         pacing.0 = ((pacing.0 + base) * 2.0 - base).min(API_MAX_INTERVAL_SECONDS);
+                        pacing.0
+                    };
+                    if streak < API_GLOBAL_LOCKOUT_STREAK || lockouts > 0 {
+                        log().warning(format_args!(
+                            "l2d.su locked catalog API skin {skin_id} (Retry-After {header:?}, {asked:.0} s); \
+                             putting it off, then {interval:.0} s more between requests"
+                        ));
+                        self.defer_api_skin(skin_id, asked);
+                        return Ok((None, spent));
+                    }
+                    // Several skins in a row: the whole API is locked.
+                    self.api_streak.store(0, std::sync::atomic::Ordering::SeqCst);
+                    let lockout = asked.min(API_LOCKOUT_MAX_SECONDS) + API_LOCKOUT_MARGIN_SECONDS;
+                    self.record_api_lockout(API_WHOLE_LOCKOUT_KEY, lockout, asked).await;
+                    let waited = {
+                        let mut pacing = self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         pacing.1 += lockout;
-                        *pacing
+                        pacing.1
                     };
                     if waited > API_LOCKOUT_BUDGET_SECONDS {
                         return Err(waited - lockout);
                     }
                     log().warning(format_args!(
-                        "l2d.su rate-limited the catalog API at skin {skin_id} (Retry-After {header:?}, {asked:.0} s asked); \
+                        "l2d.su rate-limited the catalog API for {streak} skins in a row (Retry-After {header:?}, {asked:.0} s); \
                          waiting {lockout:.0} s, then {interval:.0} s more between requests"
                     ));
                     (self.sleeper)(lockout).await;
                     lockouts += 1;
-                    if lockouts >= API_SKIN_LOCKOUTS {
-                        last_error = format!("HTTP 429 after {lockouts} lockouts");
-                        break;
-                    }
                     attempt -= 1;
                     continue;
                 }
@@ -1129,7 +1178,10 @@ impl AzurLaneCrawler {
                     }
                 }
                 Ok(response) => match parse_l2d_su_api_skin(&response.text(), skin_id) {
-                    Ok((_ship, skin)) => return Ok((Some(skin), spent)),
+                    Ok((_ship, skin)) => {
+                        self.api_streak.store(0, std::sync::atomic::Ordering::SeqCst);
+                        return Ok((Some(skin), spent));
+                    }
                     Err(error) => last_error = error.message,
                 },
             }
@@ -2768,6 +2820,15 @@ impl AzurLaneCrawler {
         let outcome = self.download_models(&entries).await?;
         self.write_backend_manifests().await?;
         let api_failures = std::mem::take(&mut *self.api_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        let deferred = std::mem::take(&mut *self.api_deferred.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
+        if !deferred.is_empty() {
+            let examples: Vec<&str> = deferred.iter().take(10).map(String::as_str).collect();
+            log().warning(format_args!(
+                "{} Azur Lane skins are locked by l2d.su's catalog API and are asked for once their lockout ends: {}",
+                deferred.len(),
+                examples.join(", ")
+            ));
+        }
         // Only what this run attempted can fail it; a model resting out its cooldown is
         // reported again once the wait lapses.
         if !outcome.failed_model_ids.is_empty() {
