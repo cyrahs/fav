@@ -92,6 +92,16 @@ const ORIGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const BROWSER_TIMEOUT: Duration = Duration::from_mins(3);
 /// How often the catalog API sync logs its progress, in ships.
 const API_PROGRESS_EVERY: usize = 100;
+/// The catalog API limits skin requests per client and locks it out for minutes once it is
+/// over (HTTP 429 with `Retry-After`, longer each time it is hit again). After a 429 the run
+/// waits the lock out plus this margin and doubles its spacing, up to the cap below.
+const API_LOCKOUT_MARGIN_SECONDS: f64 = 30.0;
+/// The wait after a 429 that names no `Retry-After`.
+const API_LOCKOUT_DEFAULT_SECONDS: f64 = 300.0;
+const API_MAX_INTERVAL_SECONDS: f64 = 60.0;
+/// The most a run waits out lockouts before it stops the sync; the ships stored so far are
+/// kept, and the next run carries on from there.
+const API_LOCKOUT_BUDGET_SECONDS: f64 = 6.0 * 3600.0;
 const CIRCUIT_LIMITED_FAILURES: u32 = 5;
 const CIRCUIT_PAUSE_SECONDS: f64 = 30.0;
 /// Characters whose manifests are built from one asset query: a few thousand rows.
@@ -563,6 +573,9 @@ pub struct AzurLaneCrawler {
     api_details: Mutex<Option<HashMap<i128, String>>>,
     /// The catalog API requests that failed for good this run, reported when it ends.
     api_failures: Mutex<Vec<String>>,
+    /// The spacing of catalog API skin requests beyond the origin interval, and the seconds
+    /// this run spent waiting out lockouts.
+    api_pacing: Mutex<(f64, f64)>,
     /// [`MANIFEST_CHARACTER_BATCH`]; tests shrink it.
     manifest_batch: i64,
     /// Tests only: how many asset queries the manifests took.
@@ -686,6 +699,7 @@ impl AzurLaneCrawler {
             legacy_index: false,
             api_details: Mutex::new(None),
             api_failures: Mutex::new(Vec::new()),
+            api_pacing: Mutex::new((0.0, 0.0)),
             manifest_batch: MANIFEST_CHARACTER_BATCH,
             #[cfg(test)]
             manifest_asset_queries: std::sync::atomic::AtomicUsize::new(0),
@@ -823,6 +837,7 @@ impl AzurLaneCrawler {
     /// are kept for the run ([`Self::sync_ship_details`]).
     async fn fetch_api_snapshots(&self) -> Result<AzurLaneSourceSnapshots, JobError> {
         self.api_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        *self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = (0.0, 0.0);
         let source = self.wire(&self.clients.source);
         let origin = self.wire(self.clients.origin_source.as_ref().unwrap_or(&self.clients.source));
         let clock = || self.now_iso();
@@ -913,7 +928,16 @@ impl AzurLaneCrawler {
             let mut skins = Vec::new();
             let mut complete = true;
             for skin_id in api_ship_skin_ids(ship) {
-                let (skin, spent) = self.fetch_api_skin(origin, skin_id, &revision).await;
+                let (skin, spent) = self.fetch_api_skin(origin, skin_id, &revision).await.map_err(|waited| {
+                    JobError::new(
+                        "CrawlRunError",
+                        format!(
+                            "l2d.su kept rate-limiting the catalog API ({:.0} min waited); {fetched} of {stale_total} changed ships \
+                             are stored and the next run carries on from there",
+                            waited / 60.0
+                        ),
+                    )
+                })?;
                 requests += spent;
                 if let Some(skin) = skin {
                     skins.push(skin);
@@ -945,17 +969,46 @@ impl AzurLaneCrawler {
     }
 
     /// One skin's detail from the catalog API, with retries; `None` once they are spent (the
-    /// failure is kept for the end of the run). The count is the requests it took.
-    async fn fetch_api_skin(&self, origin: &Wire<'_>, skin_id: i128, revision: &str) -> (Option<Dict>, u32) {
+    /// failure is kept for the end of the run). The count is the requests it took. A 429 is
+    /// waited out without using up a try; `Err` is the seconds waited once the run's lockout
+    /// budget is spent.
+    async fn fetch_api_skin(&self, origin: &Wire<'_>, skin_id: i128, revision: &str) -> Result<(Option<Dict>, u32), f64> {
         let url = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, skin_id, revision);
         let mut last_error = String::new();
         let mut spent = 0;
-        for attempt in 1..=self.pacing.origin_attempts {
+        let mut attempt = 0;
+        while attempt < self.pacing.origin_attempts {
+            attempt += 1;
             spent += 1;
             self.wait_origin().await;
+            let extra = self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).0;
+            if extra > 0.0 {
+                (self.sleeper)(extra).await;
+            }
             let mut retry_after = None;
             match origin.request("GET", &url, None).await {
                 Err(error) => last_error = error.message,
+                Ok(response) if response.status == 429 => {
+                    let lockout = retry_after_delay_seconds(Some(response.header("retry-after").as_str()), (self.clock)())
+                        .unwrap_or(API_LOCKOUT_DEFAULT_SECONDS)
+                        + API_LOCKOUT_MARGIN_SECONDS;
+                    let (interval, waited) = {
+                        let mut pacing = self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let base = self.pacing.origin_request_interval_seconds.max(1.0);
+                        pacing.0 = ((pacing.0 + base) * 2.0 - base).min(API_MAX_INTERVAL_SECONDS);
+                        pacing.1 += lockout;
+                        *pacing
+                    };
+                    if waited > API_LOCKOUT_BUDGET_SECONDS {
+                        return Err(waited - lockout);
+                    }
+                    log().warning(format_args!(
+                        "l2d.su rate-limited the catalog API at skin {skin_id}; waiting {lockout:.0} s, then {interval:.0} s more between requests"
+                    ));
+                    (self.sleeper)(lockout).await;
+                    attempt -= 1;
+                    continue;
+                }
                 Ok(response) if response.status >= 400 => {
                     last_error = format!("HTTP {}", response.status);
                     retry_after = retry_after_delay_seconds(Some(response.header("retry-after").as_str()), (self.clock)());
@@ -966,7 +1019,7 @@ impl AzurLaneCrawler {
                     }
                 }
                 Ok(response) => match parse_l2d_su_api_skin(&response.text(), skin_id) {
-                    Ok((_ship, skin)) => return (Some(skin), spent),
+                    Ok((_ship, skin)) => return Ok((Some(skin), spent)),
                     Err(error) => last_error = error.message,
                 },
             }
@@ -981,7 +1034,7 @@ impl AzurLaneCrawler {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(format!("skin {skin_id}: {last_error}"));
-        (None, spent)
+        Ok((None, spent))
     }
 
     async fn write_source_artifacts(&self, snapshots: &AzurLaneSourceSnapshots, catalog: &AzurLaneModelCatalog) -> Result<(), JobError> {
