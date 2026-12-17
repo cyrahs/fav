@@ -102,6 +102,12 @@ const API_MAX_INTERVAL_SECONDS: f64 = 60.0;
 /// The most a run waits out lockouts before it stops the sync; the ships stored so far are
 /// kept, and the next run carries on from there.
 const API_LOCKOUT_BUDGET_SECONDS: f64 = 6.0 * 3600.0;
+/// The lockouts one skin may sit out before the run gives it up and goes on to the next:
+/// the API can keep one skin locked for hours while others still answer.
+const API_SKIN_LOCKOUTS: u32 = 2;
+/// The longest lockout the run sits out in one go. The API's `Retry-After` is honoured in
+/// full up to this: asking again before it lapses only makes the lockout longer.
+const API_LOCKOUT_MAX_SECONDS: f64 = 3600.0;
 const CIRCUIT_LIMITED_FAILURES: u32 = 5;
 const CIRCUIT_PAUSE_SECONDS: f64 = 30.0;
 /// Characters whose manifests are built from one asset query: a few thousand rows.
@@ -907,7 +913,7 @@ impl AzurLaneCrawler {
         let revision = index.revision();
         let archived = self.archived_for_good().await?;
         let mut details = HashMap::with_capacity(index.ships.len());
-        let (mut reused, mut fetched, mut requests, mut from_archive) = (0usize, 0usize, 0u32, 0usize);
+        let (mut reused, mut fetched, mut stored_now, mut requests, mut from_archive) = (0usize, 0usize, 0usize, 0u32, 0usize);
         let stale_total = index
             .ships
             .iter()
@@ -947,7 +953,7 @@ impl AzurLaneCrawler {
                     JobError::new(
                         "CrawlRunError",
                         format!(
-                            "l2d.su kept rate-limiting the catalog API ({:.0} min waited); {fetched} of {stale_total} changed ships \
+                            "l2d.su kept rate-limiting the catalog API ({:.0} min waited); {stored_now} of {stale_total} changed ships \
                              are stored and the next run carries on from there",
                             waited / 60.0
                         ),
@@ -967,6 +973,7 @@ impl AzurLaneCrawler {
             if complete {
                 self.store_ship_detail_as(ship_id, &fingerprint, &json_dumps(&Value::Dict(detail.clone()))?)
                     .await?;
+                stored_now += 1;
             }
             details.insert(ship_id, detail);
             fetched += 1;
@@ -1010,13 +1017,14 @@ impl AzurLaneCrawler {
 
     /// One skin's detail from the catalog API, with retries; `None` once they are spent (the
     /// failure is kept for the end of the run). The count is the requests it took. A 429 is
-    /// waited out without using up a try; `Err` is the seconds waited once the run's lockout
-    /// budget is spent.
+    /// waited out without using up a try, up to [`API_SKIN_LOCKOUTS`] times for the skin;
+    /// `Err` is the seconds waited once the run's lockout budget is spent.
     async fn fetch_api_skin(&self, origin: &Wire<'_>, skin_id: i128, revision: &str) -> Result<(Option<Dict>, u32), f64> {
         let url = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, skin_id, revision);
         let mut last_error = String::new();
         let mut spent = 0;
         let mut attempt = 0;
+        let mut lockouts = 0;
         while attempt < self.pacing.origin_attempts {
             attempt += 1;
             spent += 1;
@@ -1029,9 +1037,8 @@ impl AzurLaneCrawler {
             match origin.request("GET", &url, None).await {
                 Err(error) => last_error = error.message,
                 Ok(response) if response.status == 429 => {
-                    let lockout = retry_after_delay_seconds(Some(response.header("retry-after").as_str()), (self.clock)())
-                        .unwrap_or(API_LOCKOUT_DEFAULT_SECONDS)
-                        + API_LOCKOUT_MARGIN_SECONDS;
+                    let lockout =
+                        api_lockout_seconds(&response.header("retry-after"), &response.text(), (self.clock)()) + API_LOCKOUT_MARGIN_SECONDS;
                     let (interval, waited) = {
                         let mut pacing = self.api_pacing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                         let base = self.pacing.origin_request_interval_seconds.max(1.0);
@@ -1046,6 +1053,11 @@ impl AzurLaneCrawler {
                         "l2d.su rate-limited the catalog API at skin {skin_id}; waiting {lockout:.0} s, then {interval:.0} s more between requests"
                     ));
                     (self.sleeper)(lockout).await;
+                    lockouts += 1;
+                    if lockouts >= API_SKIN_LOCKOUTS {
+                        last_error = format!("HTTP 429 after {lockouts} lockouts");
+                        break;
+                    }
                     attempt -= 1;
                     continue;
                 }
@@ -2724,6 +2736,30 @@ impl AzurLaneCrawler {
         }
         Ok(())
     }
+}
+
+/// How long a 429 from the catalog API locks the client out: the longer of its
+/// `Retry-After` header and the body's `retryAfter`, uncapped up to
+/// [`API_LOCKOUT_MAX_SECONDS`] (the shared helper caps at five minutes, which cut lockouts
+/// short and so kept extending them).
+fn api_lockout_seconds(header: &str, body: &str, now: DateTime<Utc>) -> f64 {
+    let header = header.trim();
+    let from_header = header.parse::<f64>().ok().filter(|seconds| seconds.is_finite()).or_else(|| {
+        #[allow(clippy::cast_precision_loss)] // reason: seconds to a lockout's end
+        fav_net::retry::parsedate_to_datetime(header).map(|at| (at - now).num_milliseconds() as f64 / 1000.0)
+    });
+    let from_body = serde_json::from_str::<serde_json::Value>(body).ok().and_then(|value| {
+        value
+            .get("error")
+            .and_then(|error| error.get("retryAfter"))
+            .or_else(|| value.get("retryAfter"))
+            .and_then(serde_json::Value::as_f64)
+    });
+    match (from_header, from_body) {
+        (None, None) => API_LOCKOUT_DEFAULT_SECONDS,
+        (header, body) => header.unwrap_or(0.0).max(body.unwrap_or(0.0)),
+    }
+    .clamp(0.0, API_LOCKOUT_MAX_SECONDS)
 }
 
 /// The scheduled job: a fresh crawler per run, reading `web.azurlane` when it starts.
