@@ -289,7 +289,7 @@ async fn a_rate_limited_skin_is_waited_out_without_using_up_its_tries() {
     let limited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&limited);
     let web = Web::start(move |_, request| {
-        if request == skin_url() && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 4 {
+        if request == skin_url() && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 1 {
             return rate_limited("300");
         }
         catalog_reply(request)
@@ -301,17 +301,76 @@ async fn a_rate_limited_skin_is_waited_out_without_using_up_its_tries() {
         .await
         .expect("update");
     assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
-    assert_eq!(web.urls().iter().filter(|seen| **seen == skin_url()).count(), 5);
+    assert_eq!(web.urls().iter().filter(|seen| **seen == skin_url()).count(), 2);
+}
+
+#[test]
+fn a_lockout_is_the_longer_of_the_header_and_the_body_up_to_an_hour() {
+    use super::super::api_lockout_seconds;
+    let now = chrono::Utc::now();
+    let body = r#"{"error":{"code":"rate_limited","message":"Too many attempts","retryAfter":820}}"#;
+    assert!((api_lockout_seconds("300", body, now) - 820.0).abs() < 1e-9);
+    assert!((api_lockout_seconds("900", "{}", now) - 900.0).abs() < 1e-9);
+    assert!((api_lockout_seconds("", "", now) - 300.0).abs() < 1e-9);
+    assert!((api_lockout_seconds("86400", "", now) - 3600.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn a_skin_that_stays_locked_is_given_up_and_the_rest_go_on() {
+    let harness = Harness::new().await;
+    let locked = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, 101_180, "r1");
+    let answered = locked.clone();
+    let web = Web::start(move |_, request| {
+        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
+            ok(
+                index_of("CN", &[index_ship(10118, 101_180, "西姆斯"), index_ship(10117, 101_170, "拉菲")]),
+                "application/json",
+            )
+        } else if request == answered {
+            rate_limited("300")
+        } else {
+            catalog_reply(request)
+        }
+    })
+    .await;
+    let error = harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect_err("one skin stayed locked");
+    assert!(
+        error.message().contains("skin 101180: HTTP 429 after 2 lockouts"),
+        "{}",
+        error.message()
+    );
+    assert_eq!(web.urls().iter().filter(|seen| **seen == locked).count(), 2);
+    // The ship after it was still asked for and archived.
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
 }
 
 #[tokio::test]
 async fn a_lockout_past_the_budget_stops_the_sync_and_keeps_what_is_stored() {
     let harness = Harness::new().await;
+    // Each skin sits out two hour-long lockouts and is given up; the third skin's second
+    // lockout runs past the six-hour budget.
     let web = Web::start(move |_, request| {
-        if request == skin_url() {
-            return rate_limited("7200");
+        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
+            ok(
+                index_of(
+                    "CN",
+                    &[
+                        index_ship(10117, 101_170, "拉菲"),
+                        index_ship(10118, 101_180, "西姆斯"),
+                        index_ship(10119, 101_190, "哈曼"),
+                    ],
+                ),
+                "application/json",
+            )
+        } else if request.contains("/skins/") {
+            rate_limited("3600")
+        } else {
+            catalog_reply(request)
         }
-        catalog_reply(request)
     })
     .await;
     let error = harness
@@ -324,7 +383,7 @@ async fn a_lockout_past_the_budget_stops_the_sync_and_keeps_what_is_stored() {
         "{}",
         error.message()
     );
-    assert!(error.message().contains("0 of 1 changed ships"), "{}", error.message());
+    assert!(error.message().contains("0 of 3 changed ships"), "{}", error.message());
     // The catalog is left alone: nothing was upserted.
     let models: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM azurlane_models")
         .fetch_one(harness.db.pool())
