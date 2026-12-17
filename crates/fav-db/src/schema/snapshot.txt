@@ -5,6 +5,13 @@ column app_settings.2 value jsonb not null
 column app_settings.3 updated_at timestamp with time zone not null default CURRENT_TIMESTAMP
 constraint app_settings app_settings_pkey PRIMARY KEY (section)
 index app_settings app_settings_pkey CREATE UNIQUE INDEX app_settings_pkey ON public.app_settings USING btree (section)
+table azurlane_api_lockout
+column azurlane_api_lockout.1 id smallint not null
+column azurlane_api_lockout.2 locked_until double precision not null
+column azurlane_api_lockout.3 retry_after double precision not null default 0
+column azurlane_api_lockout.4 updated_at timestamp with time zone not null default now()
+constraint azurlane_api_lockout azurlane_api_lockout_pkey PRIMARY KEY (id)
+index azurlane_api_lockout azurlane_api_lockout_pkey CREATE UNIQUE INDEX azurlane_api_lockout_pkey ON public.azurlane_api_lockout USING btree (id)
 table azurlane_assets
 column azurlane_assets.1 url text not null
 column azurlane_assets.2 normalized_url text not null default ''::text
