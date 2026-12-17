@@ -274,3 +274,61 @@ async fn every_l2d_su_request_goes_through_the_browser_proxy() {
             .all(|seen| seen.starts_with("https://api.l2d.su/") || seen.starts_with(ROOT))
     );
 }
+
+fn rate_limited(seconds: &str) -> crate::testutil::Reply {
+    crate::testutil::Reply::Respond {
+        status: 429,
+        headers: vec![("retry-after".to_owned(), seconds.to_owned())],
+        body: br#"{"error":{"code":"rate_limited","message":"Too many attempts"}}"#.to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_rate_limited_skin_is_waited_out_without_using_up_its_tries() {
+    let harness = Harness::new().await;
+    let limited = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&limited);
+    let web = Web::start(move |_, request| {
+        if request == skin_url() && counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 4 {
+            return rate_limited("300");
+        }
+        catalog_reply(request)
+    })
+    .await;
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect("update");
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
+    assert_eq!(web.urls().iter().filter(|seen| **seen == skin_url()).count(), 5);
+}
+
+#[tokio::test]
+async fn a_lockout_past_the_budget_stops_the_sync_and_keeps_what_is_stored() {
+    let harness = Harness::new().await;
+    let web = Web::start(move |_, request| {
+        if request == skin_url() {
+            return rate_limited("7200");
+        }
+        catalog_reply(request)
+    })
+    .await;
+    let error = harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect_err("rate-limited");
+    assert!(
+        error.message().contains("kept rate-limiting the catalog API"),
+        "{}",
+        error.message()
+    );
+    assert!(error.message().contains("0 of 1 changed ships"), "{}", error.message());
+    // The catalog is left alone: nothing was upserted.
+    let models: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM azurlane_models")
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("count");
+    assert_eq!(models, 0);
+}
