@@ -319,6 +319,16 @@ function AzurLaneForm(props: SectionFormProps) {
       <PathField {...props} />
 
       <TextField
+        label="浏览器代理"
+        value={str(props.value, 'browser_proxy')}
+        onChange={(next) => set('browser_proxy', next)}
+        mono
+        wide
+        placeholder="http://l2d-browser.proxy.svc.cluster.local"
+        hint="2026-12 起 l2d.su 的 Cloudflare 只放行真浏览器。填了以后，索引、皮肤详情和素材（l2d.su、api.l2d.su、static.l2d.online）都经这个代理在浏览器里取，优先于下面的源站代理；留空则直连（会被 403 拦下）。"
+      />
+
+      <TextField
         label="源站代理"
         value={originProxy}
         onChange={(next) => set('origin_proxy', next)}

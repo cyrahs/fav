@@ -51,14 +51,17 @@ use self::manifests::{
     model_sort_key,
 };
 use super::l2d_sources::{
-    ArchivedModel, AzurLaneModelCatalog, AzurLaneModelResourceEnumeration, AzurLaneSourceSnapshots, DEFAULT_USER_AGENT, EnumerationInputs,
-    Fetch, FetchedResponse, L2D_SU_ARCHIVED_ASSET_BASE_URLS, L2D_SU_ASSET_BASE_URL, L2D_SU_PRIMARY_REGION, L2D_SU_REFERER, L2DSuVoiceLine,
-    ModelEntry, ModelKind, PaintingIndex, SOURCE_SCHEMA_ERROR, apply_l2d_su_model_paths, apply_l2d_su_ship_classes,
-    build_azurlane_l2d_health_report, build_azurlane_model_catalog, check_origin_proxy, entry_painting_index_url,
-    enumerate_azurlane_model_resources, fetch_source_snapshots, is_hashed_asset_url, is_value_error, l2d_su_asset_url_from_legacy,
-    l2d_su_character_fingerprint, l2d_su_legacy_asset_urls, l2d_su_origin_client_options, l2d_su_ship_detail_url, model_entry_from_dict,
-    model_probe_urls, parse_l2d_su_ship_models, parse_l2d_su_ship_voices, parse_painting_index, pin_archived_entries,
-    protected_response_text, source_client_options, spine_parts_manifest_url, spine_resource_manifest,
+    API_DETAIL_FINGERPRINT_PREFIX, ArchivedModel, AzurLaneModelCatalog, AzurLaneModelResourceEnumeration, AzurLaneSourceSnapshots,
+    DEFAULT_USER_AGENT, EnumerationInputs, Fetch, FetchedResponse, L2D_SU_ARCHIVED_ASSET_BASE_URLS, L2D_SU_ASSET_BASE_URL,
+    L2D_SU_BROWSER_HOSTS, L2D_SU_ENGLISH_REGION, L2D_SU_PRIMARY_REGION, L2D_SU_REFERER, L2DSuApiIndex, L2DSuSourceSnapshot, L2DSuVoiceLine,
+    ModelEntry, ModelKind, NAGAMI_MAPPING_URL, PaintingIndex, SOURCE_SCHEMA_ERROR, api_ship_fingerprint, api_ship_id, api_ship_skin_ids,
+    apply_l2d_su_model_paths, apply_l2d_su_ship_classes, build_azurlane_l2d_health_report, build_azurlane_model_catalog,
+    build_l2d_su_api_snapshot, check_origin_proxy, entry_painting_index_url, enumerate_azurlane_model_resources, fetch_l2d_su_api_index,
+    fetch_nagami_snapshot, fetch_source_snapshots, is_current_hashed_asset_url, is_hashed_asset_url, is_value_error, l2d_su_api_skin_url,
+    l2d_su_asset_url_from_legacy, l2d_su_character_fingerprint, l2d_su_legacy_asset_urls, l2d_su_origin_client_options,
+    l2d_su_ship_detail_url, merge_l2d_su_api_ship_detail, model_entry_from_dict, model_probe_urls, parse_l2d_su_api_skin,
+    parse_l2d_su_ship_models, parse_l2d_su_ship_voices, parse_painting_index, pin_archived_entries, protected_response_text,
+    source_client_options, spine_parts_manifest_url, spine_resource_manifest,
 };
 use super::protected;
 use crate::bd2::extract::{retry_after_delay_seconds, retry_delay_seconds};
@@ -84,6 +87,11 @@ pub const ASSET_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const SOURCE_TIMEOUT: Duration = Duration::from_secs(30);
 const ORIGIN_READ_TIMEOUT: Duration = Duration::from_mins(1);
 const ORIGIN_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// The browser proxy fetches one file at a time inside a real browser, so a request may
+/// wait behind the others the run has in flight.
+const BROWSER_TIMEOUT: Duration = Duration::from_mins(3);
+/// How often the catalog API sync logs its progress, in ships.
+const API_PROGRESS_EVERY: usize = 100;
 const CIRCUIT_LIMITED_FAILURES: u32 = 5;
 const CIRCUIT_PAUSE_SECONDS: f64 = 30.0;
 /// Characters whose manifests are built from one asset query: a few thousand rows.
@@ -149,6 +157,32 @@ pub fn origin_client_options(proxy: &str, connect_host: &str) -> ClientOptions {
     }
 }
 
+/// The browser proxy's client (`web.azurlane.browser_proxy`): an HTTP forward proxy that
+/// fetches each `http://` URL it is sent as `https://` from inside a real browser on the
+/// site, since 2026-12-07 l2d.su's Cloudflare blocks every client that is not one.
+pub fn browser_client_options(proxy: &str) -> ClientOptions {
+    ClientOptions {
+        headers: asset_headers(),
+        timeout: BROWSER_TIMEOUT,
+        connect_timeout: Some(ORIGIN_CONNECT_TIMEOUT),
+        proxy: Some(proxy.to_owned()),
+        trust_env: false,
+        ..ClientOptions::default()
+    }
+}
+
+/// Whether `url` is on a host the browser proxy serves (l2d.su and its CDNs).
+fn is_browser_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or_default();
+    let host = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once('@').map_or(host, |(_, host)| host);
+    let host = host.split(':').next().unwrap_or_default().to_ascii_lowercase();
+    L2D_SU_BROWSER_HOSTS.contains(&host.as_str())
+}
+
 /// The clients a run uses. `origin_source` and `origin` carry the l2d.su ship data only;
 /// without them it goes through `source` and `assets`, as Python's fallbacks do.
 #[derive(Debug, Clone)]
@@ -161,20 +195,30 @@ pub struct Clients {
     pub origin_source: Option<HttpClient>,
     /// The per-ship detail through the origin proxy.
     pub origin: Option<HttpClient>,
+    /// Every l2d.su request (index, details, assets) through the browser proxy, when one is
+    /// configured; it takes precedence over the clients above for those hosts.
+    pub browser: Option<HttpClient>,
 }
 
 impl Clients {
     /// The production clients; a proxy httpx would refuse fails as it would there
     /// (DIVERGENCES.md D113).
-    pub fn build(origin_proxy: &str, origin_connect_host: &str) -> Result<Self, BuildError> {
+    pub fn build(origin_proxy: &str, origin_connect_host: &str, browser_proxy: &str) -> Result<Self, BuildError> {
         let assets = HttpClient::new(&asset_client_options())?;
         let source = HttpClient::new(&source_client_options(SOURCE_TIMEOUT))?;
+        let browser = if browser_proxy.is_empty() {
+            None
+        } else {
+            check_origin_proxy(browser_proxy)?;
+            Some(HttpClient::new(&browser_client_options(browser_proxy))?)
+        };
         if origin_proxy.is_empty() {
             return Ok(Self {
                 assets,
                 source,
                 origin_source: None,
                 origin: None,
+                browser,
             });
         }
         check_origin_proxy(origin_proxy)?;
@@ -188,6 +232,7 @@ impl Clients {
                 0,
             ))?),
             origin: Some(HttpClient::new(&origin_client_options(origin_proxy, origin_connect_host))?),
+            browser,
         })
     }
 }
@@ -349,6 +394,9 @@ struct RunState {
     ship_detail_payloads: HashMap<i128, Option<String>>,
     ship_voices: HashMap<i128, Vec<(i128, Vec<L2DSuVoiceLine>)>>,
     character_fingerprints: HashMap<i128, String>,
+    /// The details came from the catalog API with the index: none is fetched one ship at a
+    /// time, and a stored one from before is never read.
+    api_details: bool,
 }
 
 /// A client as the [`Fetch`] the source functions take, sending `https://` as `http://`
@@ -356,11 +404,24 @@ struct RunState {
 struct Wire<'a> {
     http: &'a HttpClient,
     plain_http: bool,
+    /// The browser proxy, which takes the l2d.su hosts' requests as `http://`.
+    browser: Option<&'a HttpClient>,
 }
 
 impl Wire<'_> {
-    fn url(&self, url: &str) -> String {
-        wire_url(url, self.plain_http)
+    /// The client for `url` and the URL as it goes on the wire.
+    fn route(&self, url: &str) -> (&HttpClient, String, bool) {
+        route(self.http, self.browser, url, self.plain_http)
+    }
+}
+
+/// The client a request for `url` goes through and its wire URL: the browser proxy for the
+/// l2d.su hosts when there is one (as `http://`, which it fetches as `https://`), else
+/// `http`. The flag says whether the URL went out as `http://`.
+fn route<'a>(http: &'a HttpClient, browser: Option<&'a HttpClient>, url: &str, plain_http: bool) -> (&'a HttpClient, String, bool) {
+    match browser {
+        Some(browser) if is_browser_url(url) => (browser, wire_url(url, true), true),
+        _ => (http, wire_url(url, plain_http), plain_http),
     }
 }
 
@@ -379,16 +440,44 @@ impl Fetch for Wire<'_> {
         timeout: Option<Duration>,
     ) -> BoxFuture<'a, Result<FetchedResponse, TransportError>> {
         Box::pin(async move {
-            let wire = self.url(url);
-            let mut response = Fetch::request(self.http, method, &wire, timeout).await?;
-            if self.plain_http
-                && let Some(rest) = response.url.strip_prefix("http://")
-            {
+            let (http, wire, plain_http) = self.route(url);
+            let mut response = Fetch::request(http, method, &wire, timeout).await?;
+            if plain_http && let Some(rest) = response.url.strip_prefix("http://") {
                 response.url = format!("https://{rest}");
             }
             Ok(response)
         })
     }
+}
+
+/// The skin `skin_id` of a stored merged detail (`ship.skins`).
+fn previous_api_skin(previous: &Dict, skin_id: i128) -> Option<Dict> {
+    let Some(Value::List(skins)) = previous.get("ship").and_then(Value::as_dict).and_then(|ship| ship.get("skins")) else {
+        return None;
+    };
+    skins
+        .iter()
+        .filter_map(Value::as_dict)
+        .find(|skin| matches!(skin.get("id"), Some(Value::Int(id)) if *id == skin_id))
+        .cloned()
+}
+
+/// The archived models that keep their files as they are: completed, from an older asset
+/// root than the current one, and still in the catalog with those files. The catalog API
+/// names every file anew (voices included), so fetching them again would only download the
+/// same files under new names.
+fn frozen_model_ids(catalog: &AzurLaneModelCatalog, archived: &[ArchivedModel]) -> HashSet<String> {
+    let archived: HashMap<&str, &str> = archived
+        .iter()
+        .filter(|model| model.completed && !is_current_hashed_asset_url(&model.entry.resources.primary_url))
+        .map(|model| (model.entry.id.as_str(), model.entry.resources.primary_url.as_str()))
+        .collect();
+    catalog
+        .entries
+        .iter()
+        .filter(|entry| archived.get(entry.id.as_str()) == Some(&entry.resources.primary_url.as_str()))
+        .map(|entry| entry.id.clone())
+        .collect()
 }
 
 /// A count or id as a `BIGINT` parameter.
@@ -468,6 +557,12 @@ pub struct AzurLaneCrawler {
     cdn_semaphore: Semaphore,
     circuit_breaker: CircuitBreaker,
     state: Mutex<RunState>,
+    /// Tests only: read the ship index from before the catalog API, as the older tests do.
+    legacy_index: bool,
+    /// The per-ship details the catalog API sync merged, by ship id, until the run takes them.
+    api_details: Mutex<Option<HashMap<i128, String>>>,
+    /// The catalog API requests that failed for good this run, reported when it ends.
+    api_failures: Mutex<Vec<String>>,
     /// [`MANIFEST_CHARACTER_BATCH`]; tests shrink it.
     manifest_batch: i64,
     /// Tests only: how many asset queries the manifests took.
@@ -588,6 +683,9 @@ impl AzurLaneCrawler {
             cdn_semaphore: Semaphore::new(CDN_CONCURRENCY),
             circuit_breaker: CircuitBreaker::default(),
             state: Mutex::new(RunState::default()),
+            legacy_index: false,
+            api_details: Mutex::new(None),
+            api_failures: Mutex::new(Vec::new()),
             manifest_batch: MANIFEST_CHARACTER_BATCH,
             #[cfg(test)]
             manifest_asset_queries: std::sync::atomic::AtomicUsize::new(0),
@@ -622,6 +720,13 @@ impl AzurLaneCrawler {
 
     #[cfg(test)]
     #[must_use]
+    pub(crate) fn with_legacy_index(mut self) -> Self {
+        self.legacy_index = true;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
     pub(crate) fn with_manifest_batch(mut self, batch: i64) -> Self {
         self.manifest_batch = batch;
         self
@@ -638,6 +743,21 @@ impl AzurLaneCrawler {
     /// `_utc_now_iso()`.
     fn now_iso(&self) -> String {
         py_isoformat_datetime(&(self.clock)().with_timezone(&utc()))
+    }
+
+    /// `http` as the [`Fetch`] the source functions take, with the browser proxy in front.
+    fn wire<'a>(&'a self, http: &'a HttpClient) -> Wire<'a> {
+        Wire {
+            http,
+            plain_http: self.plain_http,
+            browser: self.clients.browser.as_ref(),
+        }
+    }
+
+    /// The client and wire URL a CDN request for `url` goes through.
+    fn asset_route(&self, url: &str) -> (&HttpClient, String) {
+        let (http, wire, _) = route(&self.clients.assets, self.clients.browser.as_ref(), url, self.plain_http);
+        (http, wire)
     }
 
     /// The detail client of the run (`self._active_origin_client or client`).
@@ -680,14 +800,11 @@ impl AzurLaneCrawler {
     /// `_fetch_source_snapshots()`: both sources; the index requests pass the origin throttle.
     async fn fetch_source_snapshots(&self) -> Result<AzurLaneSourceSnapshots, JobError> {
         self.api_limiter.wait(&self.sleeper, &self.uniform).await;
-        let source = Wire {
-            http: &self.clients.source,
-            plain_http: self.plain_http,
-        };
-        let origin = self.clients.origin_source.as_ref().map(|http| Wire {
-            http,
-            plain_http: self.plain_http,
-        });
+        if !self.legacy_index {
+            return self.fetch_api_snapshots().await;
+        }
+        let source = self.wire(&self.clients.source);
+        let origin = self.clients.origin_source.as_ref().map(|http| self.wire(http));
         let (limiter, sleeper, uniform) = (Arc::clone(&self.origin_limiter), self.sleeper.clone(), self.uniform.clone());
         let throttle = move || -> BoxFuture<'static, ()> {
             let (limiter, sleeper, uniform) = (Arc::clone(&limiter), sleeper.clone(), uniform.clone());
@@ -701,6 +818,172 @@ impl AzurLaneCrawler {
     }
 
     /// `_write_source_artifacts(snapshots=..., catalog=...)`.
+    /// The snapshots from the catalog API (since 2026-12-07): both regions' indexes, then
+    /// every ship's detail merged from its skins, which builds the l2d.su index. The details
+    /// are kept for the run ([`Self::sync_ship_details`]).
+    async fn fetch_api_snapshots(&self) -> Result<AzurLaneSourceSnapshots, JobError> {
+        self.api_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let source = self.wire(&self.clients.source);
+        let origin = self.wire(self.clients.origin_source.as_ref().unwrap_or(&self.clients.source));
+        let clock = || self.now_iso();
+        self.api_limiter.wait(&self.sleeper, &self.uniform).await;
+        let nagami = fetch_nagami_snapshot(&source, NAGAMI_MAPPING_URL, &clock)
+            .await
+            .map_err(PyError::into_job_error)?;
+        self.wait_origin().await;
+        let (index, metadata, mut errors) = fetch_l2d_su_api_index(&origin, L2D_SU_PRIMARY_REGION, &clock)
+            .await
+            .map_err(PyError::into_job_error)?;
+        let Some(index) = index else {
+            let mut l2d_su = L2DSuSourceSnapshot::new(metadata);
+            L2D_SU_PRIMARY_REGION.clone_into(&mut l2d_su.region);
+            l2d_su.errors = errors;
+            return Ok(AzurLaneSourceSnapshots { l2d_su, nagami });
+        };
+        self.wait_origin().await;
+        let (english, _metadata, english_errors) = fetch_l2d_su_api_index(&origin, L2D_SU_ENGLISH_REGION, &clock)
+            .await
+            .map_err(PyError::into_job_error)?;
+        errors.extend(english_errors);
+        let details = self.sync_api_details(&origin, &index).await?;
+        let l2d_su = build_l2d_su_api_snapshot(metadata, L2D_SU_PRIMARY_REGION, &index, english.as_ref(), &details, errors)
+            .map_err(PyError::into_job_error)?;
+        let mut payloads = HashMap::with_capacity(details.len());
+        for (ship_id, detail) in details {
+            payloads.insert(ship_id, json_dumps(&Value::Dict(detail))?);
+        }
+        *self.api_details.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payloads);
+        Ok(AzurLaneSourceSnapshots { l2d_su, nagami })
+    }
+
+    /// Every ship's merged detail: the stored one while the ship's index entry is unchanged,
+    /// else one request per skin. A ship whose skins all came back is stored; one with a
+    /// failed skin keeps that skin from its stored detail, if any, and is asked for again
+    /// next run.
+    async fn sync_api_details(&self, origin: &Wire<'_>, index: &L2DSuApiIndex) -> Result<HashMap<i128, Dict>, JobError> {
+        use futures_util::TryStreamExt as _;
+
+        let mut rows = sqlx::query(
+            "SELECT ship_group_id, fingerprint, payload->'ship'->>'className' AS class_name,
+                CASE WHEN starts_with(fingerprint, $1) THEN payload::text ELSE '' END AS payload
+            FROM azurlane_ship_details;",
+        )
+        .bind(API_DETAIL_FINGERPRINT_PREFIX)
+        .fetch(self.db.pool());
+        let mut stored: HashMap<i128, (String, String, String)> = HashMap::new();
+        while let Some(row) = rows.try_next().await.map_err(|error| db_job_error(&fav_db::DbError::Sqlx(error)))? {
+            let ship_id: i64 = column(&row, "ship_group_id")?;
+            stored.insert(
+                i128::from(ship_id),
+                (
+                    row_text(&row, "fingerprint")?,
+                    row_text(&row, "class_name")?,
+                    row_text(&row, "payload")?,
+                ),
+            );
+        }
+        drop(rows);
+        let revision = index.revision();
+        let mut details = HashMap::with_capacity(index.ships.len());
+        let (mut reused, mut fetched, mut requests) = (0usize, 0usize, 0u32);
+        let stale_total = index
+            .ships
+            .iter()
+            .filter(|ship| {
+                stored
+                    .get(&api_ship_id(ship))
+                    .is_none_or(|(fingerprint, _, _)| *fingerprint != api_ship_fingerprint(ship))
+            })
+            .count();
+        for ship in &index.ships {
+            let ship_id = api_ship_id(ship);
+            let fingerprint = api_ship_fingerprint(ship);
+            let (stored_fingerprint, class_name, stored_payload) = stored.get(&ship_id).cloned().unwrap_or_default();
+            let previous = match pyjson::loads(&stored_payload) {
+                Ok(Value::Dict(previous)) => Some(previous),
+                _ => None,
+            };
+            if stored_fingerprint == fingerprint
+                && let Some(previous) = previous
+            {
+                details.insert(ship_id, previous);
+                reused += 1;
+                continue;
+            }
+            let mut skins = Vec::new();
+            let mut complete = true;
+            for skin_id in api_ship_skin_ids(ship) {
+                let (skin, spent) = self.fetch_api_skin(origin, skin_id, &revision).await;
+                requests += spent;
+                if let Some(skin) = skin {
+                    skins.push(skin);
+                    continue;
+                }
+                complete = false;
+                if let Some(skin) = previous.as_ref().and_then(|previous| previous_api_skin(previous, skin_id)) {
+                    skins.push(skin);
+                }
+            }
+            let detail = merge_l2d_su_api_ship_detail(ship, skins, &revision, L2D_SU_PRIMARY_REGION, &class_name);
+            if complete {
+                self.store_ship_detail_as(ship_id, &fingerprint, &json_dumps(&Value::Dict(detail.clone()))?)
+                    .await?;
+            }
+            details.insert(ship_id, detail);
+            fetched += 1;
+            if fetched % API_PROGRESS_EVERY == 0 {
+                log().info(format_args!(
+                    "Azur Lane catalog API: {fetched}/{stale_total} changed ships fetched, {requests} requests"
+                ));
+            }
+        }
+        log().info(format_args!(
+            "Azur Lane ship details: {} ships, {reused} unchanged, {fetched} fetched, {requests} catalog API requests",
+            index.ships.len()
+        ));
+        Ok(details)
+    }
+
+    /// One skin's detail from the catalog API, with retries; `None` once they are spent (the
+    /// failure is kept for the end of the run). The count is the requests it took.
+    async fn fetch_api_skin(&self, origin: &Wire<'_>, skin_id: i128, revision: &str) -> (Option<Dict>, u32) {
+        let url = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, skin_id, revision);
+        let mut last_error = String::new();
+        let mut spent = 0;
+        for attempt in 1..=self.pacing.origin_attempts {
+            spent += 1;
+            self.wait_origin().await;
+            let mut retry_after = None;
+            match origin.request("GET", &url, None).await {
+                Err(error) => last_error = error.message,
+                Ok(response) if response.status >= 400 => {
+                    last_error = format!("HTTP {}", response.status);
+                    retry_after = retry_after_delay_seconds(Some(response.header("retry-after").as_str()), (self.clock)());
+                    // The browser proxy answers 502 when the browser's fetch failed, which is
+                    // how the site's rate limit shows; a plain client error will not change.
+                    if !LIMITED_STATUSES.contains(&response.status) && response.status < 500 {
+                        break;
+                    }
+                }
+                Ok(response) => match parse_l2d_su_api_skin(&response.text(), skin_id) {
+                    Ok((_ship, skin)) => return (Some(skin), spent),
+                    Err(error) => last_error = error.message,
+                },
+            }
+            log().warning(format_args!(
+                "Failed to fetch Azur Lane skin detail {url} (attempt {attempt}): {last_error}"
+            ));
+            if attempt < self.pacing.origin_attempts {
+                (self.sleeper)(self.retry_delay(attempt, retry_after)).await;
+            }
+        }
+        self.api_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(format!("skin {skin_id}: {last_error}"));
+        (None, spent)
+    }
+
     async fn write_source_artifacts(&self, snapshots: &AzurLaneSourceSnapshots, catalog: &AzurLaneModelCatalog) -> Result<(), JobError> {
         let health_report =
             build_azurlane_l2d_health_report(snapshots, Some(catalog), None, None, self.now_iso()).map_err(PyError::into_job_error)?;
@@ -1189,10 +1472,9 @@ impl AzurLaneCrawler {
             .await
             .map_err(|error| AttemptError::Raise(JobError::new("RuntimeError", error.to_string())))?;
         self.wait_cdn().await;
-        let mut response = self
-            .clients
-            .assets
-            .send(Request::get(wire_url(url, self.plain_http)))
+        let (http, wire) = self.asset_route(url);
+        let mut response = http
+            .send(Request::get(wire))
             .await
             .map_err(|error| AttemptError::Retry(pyerr::transport_error(&error)))?;
         let status = response.status();
@@ -1452,7 +1734,8 @@ impl AzurLaneCrawler {
     async fn asset_url_exists(&self, url: &str) -> bool {
         for method in [Method::HEAD, Method::GET] {
             self.wait_cdn().await;
-            let Ok(response) = self.clients.assets.send(Request::new(method, wire_url(url, self.plain_http))).await else {
+            let (http, wire) = self.asset_route(url);
+            let Ok(response) = http.send(Request::new(method, wire)).await else {
                 return false;
             };
             let status = response.status();
@@ -1507,10 +1790,7 @@ impl AzurLaneCrawler {
     /// `_read_ship_detail(client=..., url=..., attempt=...)`: one origin attempt; a failure is
     /// usually a blocked proxy exit, so the caller retries.
     async fn read_ship_detail(&self, url: &str, attempt: u32) -> Option<String> {
-        let wire = Wire {
-            http: self.origin_client(),
-            plain_http: self.plain_http,
-        };
+        let wire = self.wire(self.origin_client());
         let result = async {
             let response = wire.request("GET", url, None).await.map_err(|error| error.message)?;
             if let Some(message) = status_error_message(response.status, &response.url, None) {
@@ -1561,6 +1841,11 @@ impl AzurLaneCrawler {
     /// `_store_ship_detail(ship_id=..., payload=...)`.
     async fn store_ship_detail(&self, ship_id: i128, payload: &str) -> Result<(), JobError> {
         let fingerprint = self.state().character_fingerprints.get(&ship_id).cloned().unwrap_or_default();
+        self.store_ship_detail_as(ship_id, &fingerprint, payload).await
+    }
+
+    /// Store a ship's detail under `fingerprint`.
+    async fn store_ship_detail_as(&self, ship_id: i128, fingerprint: &str, payload: &str) -> Result<(), JobError> {
         self.execute(
             "INSERT INTO azurlane_ship_details (ship_group_id, region, fingerprint, payload, fetched_at)
             VALUES ($1, $2, $3, $4::jsonb, NOW())
@@ -1582,8 +1867,14 @@ impl AzurLaneCrawler {
 
     /// `_ship_detail_source(client=..., ship_id=...)`: the stored detail, else the origin's.
     async fn ship_detail_source(&self, ship_id: i128) -> Result<Option<String>, JobError> {
-        if let Some(payload) = self.state().ship_detail_payloads.get(&ship_id) {
-            return Ok(payload.clone());
+        {
+            let run = self.state();
+            if let Some(payload) = run.ship_detail_payloads.get(&ship_id) {
+                return Ok(payload.clone());
+            }
+            if run.api_details {
+                return Ok(None);
+            }
         }
         let rows = self
             .execute(
@@ -1607,6 +1898,15 @@ impl AzurLaneCrawler {
     /// index entry changed since its detail was stored.
     async fn sync_ship_details(&self, snapshots: &AzurLaneSourceSnapshots) -> Result<(), JobError> {
         use futures_util::TryStreamExt as _;
+
+        let api_details = self.api_details.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        if let Some(details) = api_details {
+            let mut run = self.state();
+            run.api_details = true;
+            run.ship_detail_payloads
+                .extend(details.into_iter().map(|(ship_id, payload)| (ship_id, Some(payload))));
+            return Ok(());
+        }
 
         let mut rows = sqlx::query("SELECT ship_group_id, fingerprint FROM azurlane_ship_details;").fetch(self.db.pool());
         let mut stored: HashMap<i128, String> = HashMap::new();
@@ -2277,6 +2577,11 @@ impl AzurLaneCrawler {
         let archived = self.archived_models().await?;
         let catalog = pin_archived_entries(&catalog, &archived);
         check_archive_continuity(&catalog, &archived)?;
+        let frozen = if self.legacy_index {
+            HashSet::new()
+        } else {
+            frozen_model_ids(&catalog, &archived)
+        };
         drop(archived);
         *self.state() = RunState::default();
         self.sync_ship_details(&snapshots).await?;
@@ -2285,8 +2590,21 @@ impl AzurLaneCrawler {
         self.write_source_artifacts(&snapshots, &catalog).await?;
         self.upsert_catalog_state(&catalog).await?;
         log().info(format_args!("Found {} Azur Lane model entries", catalog.entries.len()));
-        let outcome = self.download_models(&catalog.entries).await?;
+        let entries: Vec<ModelEntry> = catalog
+            .entries
+            .iter()
+            .filter(|entry| !frozen.contains(&entry.id))
+            .cloned()
+            .collect();
+        if !frozen.is_empty() {
+            log().info(format_args!(
+                "Keeping {} completed Azur Lane model(s) archived from an older asset root as they are",
+                frozen.len()
+            ));
+        }
+        let outcome = self.download_models(&entries).await?;
         self.write_backend_manifests().await?;
+        let api_failures = std::mem::take(&mut *self.api_failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
         // Only what this run attempted can fail it; a model resting out its cooldown is
         // reported again once the wait lapses.
         if !outcome.failed_model_ids.is_empty() {
@@ -2299,6 +2617,17 @@ impl AzurLaneCrawler {
                 message = format!("{message} ({} more still in retry cooldown)", outcome.cooldown_model_ids.len());
             }
             return Err(JobError::new("CrawlRunError", message));
+        }
+        if !api_failures.is_empty() {
+            let examples: Vec<&str> = api_failures.iter().take(5).map(String::as_str).collect();
+            return Err(JobError::new(
+                "CrawlRunError",
+                format!(
+                    "{} Azur Lane skin details failed and are asked for again next run: {}",
+                    api_failures.len(),
+                    examples.join(", ")
+                ),
+            ));
         }
         Ok(())
     }
@@ -2328,7 +2657,7 @@ impl Source for AzurLaneJob {
 /// `AzurLane()` as the job builds it: the path, origin proxy and origin interval from the
 /// settings.
 pub fn crawler_from_settings(config: &fav_core::settings::AzurLane, db: Db) -> Result<AzurLaneCrawler, JobError> {
-    let clients = Clients::build(&config.origin_proxy, &config.origin_connect_host)
+    let clients = Clients::build(&config.origin_proxy, &config.origin_connect_host, &config.browser_proxy)
         .map_err(|error| JobError::new("ValueError", error.to_string()))?;
     Ok(AzurLaneCrawler::new(
         config.path.as_str(),

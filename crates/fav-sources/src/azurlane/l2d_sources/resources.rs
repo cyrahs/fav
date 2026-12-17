@@ -240,14 +240,18 @@ fn painting_resource_specs(
     painting_index: Option<&PaintingIndex>,
 ) -> Result<Vec<ResourceSpec>, PyError> {
     let painting_key = painting_key_from_url(&entry.resources.primary_url)?;
-    let mut specs = vec![ResourceSpec::new(
-        AssetKind::PaintingImage,
-        entry.resources.primary_url.clone(),
-        entry_local_base_url(entry, &entry.resources.primary_url),
-        asset_context(entry, &metadata(vec![("painting_field", Value::from("image"))])),
-    )];
+    let image_url = painting_image_url(entry, painting_index);
+    let mut specs = Vec::new();
+    if !image_url.is_empty() {
+        specs.push(ResourceSpec::new(
+            AssetKind::PaintingImage,
+            image_url.clone(),
+            entry_local_base_url(entry, &image_url),
+            asset_context(entry, &metadata(vec![("painting_field", Value::from("image"))])),
+        ));
+    }
     if let Some(painting_index) = painting_index {
-        specs.extend(painting_layer_specs(entry, &painting_key, painting_index)?);
+        specs.extend(painting_layer_specs(entry, &painting_key, &image_url, painting_index)?);
     }
     // No case fallback is spelled out here: the downloader derives case variants for any
     // candidate that fails, which covers the filename and the key-bearing directory alike.
@@ -313,7 +317,26 @@ fn painting_resource_specs(
 
 /// `_painting_layer_specs`: the index, the sibling layer sheets, and the mesh that unpacks
 /// each one (none for a `raw` layer, whose mesh URL answers with the site's SPA shell).
-fn painting_layer_specs(entry: &ModelEntry, painting_key: &str, painting_index: &PaintingIndex) -> Result<Vec<ResourceSpec>, PyError> {
+/// The painting sheet: the entry's primary URL, except where the source lists only the layer
+/// index (the catalog API since 2026-12-07), whose first drawable layer is the sheet. Empty
+/// while that index cannot be read.
+fn painting_image_url(entry: &ModelEntry, painting_index: Option<&PaintingIndex>) -> String {
+    let primary = &entry.resources.primary_url;
+    if primary.is_empty() || *primary != entry.resources.painting_index_url {
+        return primary.clone();
+    }
+    painting_index
+        .and_then(|index| index.layers.iter().find(|layer| !layer.image_url.is_empty()))
+        .map(|layer| layer.image_url.clone())
+        .unwrap_or_default()
+}
+
+fn painting_layer_specs(
+    entry: &ModelEntry,
+    painting_key: &str,
+    image_url: &str,
+    painting_index: &PaintingIndex,
+) -> Result<Vec<ResourceSpec>, PyError> {
     let mut specs = vec![ResourceSpec::new(
         AssetKind::PaintingIndex,
         painting_index.index_url.clone(),
@@ -331,7 +354,7 @@ fn painting_layer_specs(entry: &ModelEntry, painting_key: &str, painting_index: 
     };
     for layer in &painting_index.layers {
         if !layer.image_url.is_empty() {
-            if split(&layer.image_url)?.path != split(&entry.resources.primary_url)?.path {
+            if image_url.is_empty() || split(&layer.image_url)?.path != split(image_url)?.path {
                 specs.push(ResourceSpec::new(
                     AssetKind::PaintingLayer,
                     layer.image_url.clone(),

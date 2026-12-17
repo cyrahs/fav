@@ -1,0 +1,276 @@
+//! `update()` over the catalog API (since 2026-12-07): the index, the per-skin details kept
+//! between runs, the files below static.l2d.online, and the archive left as it is.
+
+use serde_json::json;
+
+use super::{Harness, Web, not_found, ok, test_pacing};
+use crate::azurlane::l2d_sources::{
+    ArchivedModel, AzurLaneModelCatalog, L2D_SU_ENGLISH_REGION, L2D_SU_PRIMARY_REGION, ModelEntry, NAGAMI_MAPPING_URL,
+    l2d_su_api_index_url, l2d_su_api_skin_url, model_entry_from_dict,
+};
+
+const ROOT: &str = "https://static.l2d.online/";
+
+fn asset(dir: char, name: char, ext: &str) -> String {
+    format!(
+        "azurlane/assets/{}/{}.{ext}",
+        dir.to_string().repeat(16),
+        name.to_string().repeat(32)
+    )
+}
+
+fn url(path: &str) -> String {
+    format!("{ROOT}{path}")
+}
+
+fn index_ship(ship_id: i64, skin_id: i64, ship_name: &str) -> serde_json::Value {
+    json!({
+        "shipGroupId": ship_id,
+        "name": ship_name,
+        "defaultSkinId": skin_id,
+        "skins": [{"id": skin_id, "name": ship_name, "skinType": -1, "modelType": "live2d"}],
+    })
+}
+
+fn index_of(region: &str, ships: &[serde_json::Value]) -> String {
+    json!({"locale": region, "version": "9.8.166", "catalogRevision": "r1", "assetBaseUrl": ROOT, "ships": ships}).to_string()
+}
+
+fn index(region: &str, ship_name: &str) -> String {
+    index_of(region, &[index_ship(10117, 101_170, ship_name)])
+}
+
+fn skin_detail() -> String {
+    json!({
+        "locale": "CN",
+        "catalogRevision": "r1",
+        "ship": {
+            "shipGroupId": 10117,
+            "name": "拉菲",
+            "skins": [{
+                "id": 101_170,
+                "name": "拉菲",
+                "painting": "lafei",
+                "prefab": "lafei",
+                "modelType": "live2d",
+                "skinType": -1,
+                "paintingFaceIds": [],
+                "directResources": true,
+                "assetPaths": {"paintingPaths": [asset('1', 'a', "json")]},
+                "model": {"type": "live2d", "path": asset('4', 'd', "model3.json"), "key": "lafei"},
+                "words": [{"key": "battle", "voiceName": "旗舰开战", "voicePath": asset('7', '0', "ogg"), "text": "……"}],
+            }],
+        },
+    })
+    .to_string()
+}
+
+fn painting_index() -> String {
+    let image = asset('2', 'b', "webp");
+    let mesh = asset('3', 'c', "obj");
+    json!({
+        "lafei": {
+            "size": [1020, 992],
+            "rawSize": [1024, 682],
+            "position": [0, 0],
+            "image": format!("../{}", image.trim_start_matches("azurlane/assets/")),
+            "mesh": format!("../{}", mesh.trim_start_matches("azurlane/assets/")),
+        },
+        "face": {"size": [100, 100], "pivot": [0.5, 0.5], "position": [0, 0]},
+    })
+    .to_string()
+}
+
+fn model3() -> String {
+    json!({
+        "Version": 3,
+        "FileReferences": {
+            "Moc": format!("../{}", asset('5', 'e', "moc3").trim_start_matches("azurlane/assets/")),
+            "Textures": [format!("../{}", asset('6', 'f', "webp").trim_start_matches("azurlane/assets/"))],
+        },
+    })
+    .to_string()
+}
+
+fn skin_url() -> String {
+    l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, 101_170, "r1")
+}
+
+async fn catalog_web() -> Web {
+    Web::start(|_, request| catalog_reply(request)).await
+}
+
+/// The one-ship catalog and every file it names.
+fn catalog_reply(request: &str) -> crate::testutil::Reply {
+    {
+        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) {
+            ok(index("CN", "拉菲"), "application/json")
+        } else if request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
+            ok(index("EN", "Laffey"), "application/json")
+        } else if request == skin_url() {
+            ok(skin_detail(), "application/json")
+        } else if request == NAGAMI_MAPPING_URL {
+            ok("{}", "application/json")
+        } else if request == url(&asset('1', 'a', "json")) {
+            ok(painting_index(), "application/json")
+        } else if request == url(&asset('2', 'b', "webp")) || request == url(&asset('6', 'f', "webp")) {
+            ok("webp-bytes", "image/webp")
+        } else if request == url(&asset('3', 'c', "obj")) {
+            ok("g mesh\nv 0 0 0\n", "application/x-tgif")
+        } else if request == url(&asset('4', 'd', "model3.json")) {
+            ok(model3(), "application/json")
+        } else if request == url(&asset('5', 'e', "moc3")) {
+            ok("moc-bytes", "application/octet-stream")
+        } else if request == url(&asset('7', '0', "ogg")) {
+            ok("ogg-bytes", "audio/ogg")
+        } else {
+            not_found()
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_catalog_api_archives_a_ship_and_keeps_its_detail() {
+    let harness = Harness::new().await;
+    let web = catalog_web().await;
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect("first update");
+
+    let live2d = harness.model("azurlane:live2d:lafei:skin-101170").await;
+    assert!(live2d.completed, "{live2d:?}");
+    assert_eq!(live2d.primary_url, url(&asset('4', 'd', "model3.json")));
+    assert!(harness.model("azurlane:painting:lafei:skin-101170").await.completed);
+    assert_eq!(harness.asset(&url(&asset('5', 'e', "moc3"))).await.status, "downloaded");
+    assert_eq!(harness.asset(&url(&asset('7', '0', "ogg"))).await.status, "downloaded");
+    let skin_requests = |web: &Web| web.urls().iter().filter(|seen| **seen == skin_url()).count();
+    assert_eq!(skin_requests(&web), 1);
+
+    // The ship's index entry is unchanged, so its stored detail serves the second run.
+    harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect("second update");
+    assert_eq!(skin_requests(&web), 1);
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.active);
+}
+
+#[tokio::test]
+async fn a_failed_skin_detail_fails_the_run_after_the_rest() {
+    let harness = Harness::new().await;
+    let failing = l2d_su_api_skin_url(L2D_SU_PRIMARY_REGION, 101_180, "r1");
+    let answered = failing.clone();
+    let web = Web::start(move |_, request| {
+        if request == l2d_su_api_index_url(L2D_SU_PRIMARY_REGION) || request == l2d_su_api_index_url(L2D_SU_ENGLISH_REGION) {
+            ok(
+                index_of("CN", &[index_ship(10117, 101_170, "拉菲"), index_ship(10118, 101_180, "西姆斯")]),
+                "application/json",
+            )
+        } else if request == answered {
+            crate::testutil::Reply::status(502)
+        } else {
+            catalog_reply(request)
+        }
+    })
+    .await;
+    let error = harness
+        .api_crawler_with(web.clients(), test_pacing())
+        .update()
+        .await
+        .expect_err("the skin detail failed");
+    assert!(error.message().contains("1 Azur Lane skin details failed"), "{}", error.message());
+    assert_eq!(web.urls().iter().filter(|seen| **seen == failing).count(), 3);
+    // The other ship is archived; the incomplete one is not stored, so the next run asks again.
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM azurlane_ship_details WHERE ship_group_id = 10118")
+        .fetch_one(harness.db.pool())
+        .await
+        .expect("count");
+    assert_eq!(stored, 0);
+}
+
+fn entry(model_id: &str, primary_url: &str) -> ModelEntry {
+    let payload = json!({
+        "id": model_id,
+        "type": "live2d",
+        "source": "l2d.su",
+        "character": {"key": "lafei", "id": 10117},
+        "costume": {"key": "lafei", "id": 101_170},
+        "resources": {"primary_url": primary_url},
+    });
+    model_entry_from_dict(&fav_core::pyjson::loads(&payload.to_string()).expect("json")).expect("entry")
+}
+
+#[test]
+fn completed_archives_from_an_older_root_are_frozen() {
+    let old = "https://static.l2d.su/al/assets/0123456789abcdef/0123456789abcdef0123456789abcdef.model3.json";
+    let current = url(&asset('4', 'd', "model3.json"));
+    let archived = vec![
+        ArchivedModel {
+            entry: entry("old-complete", old),
+            completed: true,
+        },
+        ArchivedModel {
+            entry: entry("old-incomplete", old),
+            completed: false,
+        },
+        ArchivedModel {
+            entry: entry("current-complete", &current),
+            completed: true,
+        },
+        ArchivedModel {
+            entry: entry("moved", old),
+            completed: true,
+        },
+    ];
+    let catalog = AzurLaneModelCatalog {
+        entries: vec![
+            entry("old-complete", old),
+            entry("old-incomplete", &current),
+            entry("current-complete", &current),
+            entry("moved", &current),
+        ],
+        nagami_fallback_candidates: Vec::new(),
+    };
+    let frozen = super::super::frozen_model_ids(&catalog, &archived);
+    assert_eq!(frozen.into_iter().collect::<Vec<_>>(), vec!["old-complete".to_owned()]);
+}
+
+#[test]
+fn the_browser_proxy_takes_only_the_l2d_su_hosts() {
+    use super::super::is_browser_url;
+    assert!(is_browser_url("https://api.l2d.su/api/catalogs/azurlane/CN"));
+    assert!(is_browser_url("https://static.l2d.online/azurlane/assets/a.webp"));
+    assert!(is_browser_url("https://L2D.SU:443/azurlane/"));
+    assert!(!is_browser_url("https://data.nagami.moe/live2d/EN/l2d_mapping.json"));
+    assert!(!is_browser_url("https://example.com/l2d.su"));
+}
+
+#[tokio::test]
+async fn every_l2d_su_request_goes_through_the_browser_proxy() {
+    let harness = Harness::new().await;
+    let browser = catalog_web().await;
+    // Everything else answers only the nagami mapping.
+    let direct = Web::start(|_, request| {
+        if request == NAGAMI_MAPPING_URL {
+            ok("{}", "application/json")
+        } else {
+            not_found()
+        }
+    })
+    .await;
+    let mut clients = direct.clients();
+    clients.browser = Some(browser.client(super::super::browser_client_options("http://unused.invalid")));
+    harness.api_crawler_with(clients, test_pacing()).update().await.expect("update");
+    assert!(harness.model("azurlane:live2d:lafei:skin-101170").await.completed);
+    assert_eq!(direct.urls(), vec![NAGAMI_MAPPING_URL.to_owned()]);
+    assert!(
+        browser
+            .urls()
+            .iter()
+            .all(|seen| seen.starts_with("https://api.l2d.su/") || seen.starts_with(ROOT))
+    );
+}

@@ -34,7 +34,7 @@ fn azurlane_origin_client_disables_connection_reuse() {
     assert_eq!(origin.max_keepalive_connections, 0);
     assert_eq!(origin.proxy.as_deref(), Some(ORIGIN_PROXY));
     assert!(asset_client_options().max_keepalive_connections > 0);
-    let clients = Clients::build(ORIGIN_PROXY, "static.l2d.su").expect("clients");
+    let clients = Clients::build(ORIGIN_PROXY, "static.l2d.su", "").expect("clients");
     assert!(clients.origin.is_some());
     assert!(clients.origin_source.is_some());
 }
@@ -58,7 +58,7 @@ fn azurlane_origin_client_has_no_fallback_when_the_connect_host_is_empty() {
 // py: tests/test_azurlane.py::test_azurlane_origin_client_is_the_direct_client_when_no_proxy_is_configured
 #[test]
 fn azurlane_origin_client_is_the_direct_client_when_no_proxy_is_configured() {
-    let clients = Clients::build("", "static.l2d.su").expect("clients");
+    let clients = Clients::build("", "static.l2d.su", "").expect("clients");
     // Without its own clients the run sends the ship data through the direct ones.
     assert!(clients.origin.is_none());
     assert!(clients.origin_source.is_none());
