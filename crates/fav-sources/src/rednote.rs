@@ -66,6 +66,10 @@ pub const MISSING_RUNS_BEFORE_RETIRING: i32 = 3;
 const LOGIN_CHECK_ATTEMPTS: u32 = 2;
 /// How long the site gets to produce the next page of the likes list while scrolling.
 pub const LIKE_PAGE_TIMEOUT: Duration = Duration::from_secs(25);
+/// How many likes-list responses without a readable body one page may pass over before
+/// the walk fails on one. Reading a new note navigates away from the list, and a request
+/// the list fired just before that can be captured with its body already gone.
+const UNREADABLE_LIKE_PAGES: u32 = 3;
 
 const SESSION_EXPIRED_CODES: [i128; 2] = [-100, -101];
 /// A rotated CDN URL answers 403, a deleted note's 404 (so does a rotated one): recorded,
@@ -961,12 +965,25 @@ impl RedNote {
     }
 
     /// `_next_like_page`: one page of the likes list, from the browser's own XHR.
+    /// A response whose body could not be read (left behind when reading a note navigated
+    /// away from the list) is passed over, up to [`UNREADABLE_LIKE_PAGES`] times.
     async fn next_like_page(&self, browser: &mut dyn NoteBrowser) -> Result<Option<LikePage>, JobError> {
-        let captured: Option<CapturedPage> = browser
-            .next_like_page(LIKE_PAGE_TIMEOUT)
-            .await
-            .map_err(|error| browser_error(&error))?;
-        let Some(captured) = captured else { return Ok(None) };
+        let mut unreadable = 0;
+        let captured = loop {
+            let captured: Option<CapturedPage> = browser
+                .next_like_page(LIKE_PAGE_TIMEOUT)
+                .await
+                .map_err(|error| browser_error(&error))?;
+            let Some(captured) = captured else { return Ok(None) };
+            if captured.body.is_some() || RISK_CONTROL_STATUS_CODES.contains(&captured.status) || unreadable >= UNREADABLE_LIKE_PAGES {
+                break captured;
+            }
+            unreadable += 1;
+            log().warning(format!(
+                "RedNote passed over a likes-list response (HTTP {}) without a readable body, {unreadable}/{UNREADABLE_LIKE_PAGES}",
+                captured.status
+            ));
+        };
         if RISK_CONTROL_STATUS_CODES.contains(&captured.status) {
             return Err(rednote_error(
                 format!(
