@@ -1080,6 +1080,44 @@ async fn the_newest_likes_arrive_with_the_page_and_are_not_skipped() {
     database.drop_database().await;
 }
 
+fn unreadable_like_page(cursor: &str) -> CapturedPage {
+    CapturedPage {
+        body: None,
+        ..like_page(json!([]), cursor, true, 200)
+    }
+}
+
+#[tokio::test]
+async fn a_likes_response_left_without_its_body_is_passed_over() {
+    // Reading the newest likes navigates away from the list; a request the list fired just
+    // before is then captured with its body gone (2026-12-21 18:00 and 12-22 00:00), and
+    // the walk carries on with the next response instead of failing the run.
+    let browser = FakeBrowser::new()
+        .initial(json!([{"note_id": "newest-1", "xsec_token": "T1"}]))
+        .pages(vec![
+            unreadable_like_page(""),
+            like_page(json!([{"note_id": "older-1", "xsec_token": "T2"}]), "c1", false, 200),
+        ]);
+    let (database, result) = crawl_with(browser, json!({}), true, &[]).await;
+    result.expect("walked");
+
+    let archived = resolved_note_ids(database.db()).await;
+    assert!(archived.contains(&"newest-1".to_owned()));
+    assert!(archived.contains(&"older-1".to_owned()));
+    database.drop_database().await;
+}
+
+#[tokio::test]
+async fn a_likes_list_that_never_gives_a_readable_body_still_fails() {
+    let pages = (0..=UNREADABLE_LIKE_PAGES).map(|_| unreadable_like_page("c1")).collect();
+    let browser = FakeBrowser::new().pages(pages);
+    let (database, result) = crawl_with(browser, json!({}), true, &[]).await;
+    let error = result.expect_err("no readable page");
+    assert_eq!(error.class_name(), "TypeError");
+    assert_eq!(error.message(), "RedNote returned a body that is not an object");
+    database.drop_database().await;
+}
+
 // py: tests/test_rednote.py::test_only_the_site_saying_404_counts_toward_retiring_a_note
 #[tokio::test]
 async fn only_the_site_saying_404_counts_toward_retiring_a_note() {
